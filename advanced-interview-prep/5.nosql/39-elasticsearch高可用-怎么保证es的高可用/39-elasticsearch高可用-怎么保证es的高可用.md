@@ -1,7 +1,7 @@
 # 面经总结 39：Elasticsearch 高可用——怎么保证 Elasticsearch 的高可用？
 
 > 来源：极客时间《后端工程师的高阶面经》邓明（NoSQL 模块 39 讲）
-> 整理日期：2026-11-06
+> 整理日期：2026-11-06 ｜ 加餐讨论：2026-11-30
 
 ---
 
@@ -187,3 +187,110 @@ PUT /orders/_doc/1?routing=user_10086
 
 **30 秒话术**：
 > "订单的分片键由查询模式决定：C 端为主 routing=buyer_id，B 端为主 routing=seller_id，两端都重就双写两份索引用存储换两端单分片命中——和分库分表卖家查买家同一思路。按订单号查用基因法，ID 低位揉入路由分桶。两个坑：大买家热点分片用 routing_partition_size 打散；订单是时序数据，配合按月 rollover——时间维度管归档、routing 维度管命中。"
+
+---
+
+## 六、生产实战加餐：订单索引体检与分片规划（2026-11-30 补充）
+
+> 来源：对生产 ES 集群（7.17.16，5 存储节点 + 1 专职节点）的一次真实体检与优化讨论。可直接作为"你实践中怎么做的"的面试素材。
+
+### 1. 只读体检命令清单（对生产零风险）
+
+```bash
+# 全部索引：主分片数/副本/文档数/大小，按主存储降序
+GET _cat/indices?v&h=health,status,index,pri,rep,docs.count,docs.deleted,pri.store.size,store.size&s=pri.store.size:desc
+# 排除 . 开头的系统索引；hidden 索引用 expand_wildcards=all
+GET _cat/indices/*,-.*?v&s=index
+# 集群总索引数/总分片数
+GET _cluster/stats?filter_path=indices.shards,indices.count
+# 每节点分片数与磁盘——看分布均不均
+GET _cat/allocation?v
+# 节点角色与堆内存（校验"每GB堆20分片"）
+GET _cat/nodes?v&h=name,node.role,heap.max,heap.current
+# yellow / UNASSIGNED 分片直接问集群要原因
+GET _cluster/allocation/explain
+# 单个索引的分片实际分布（p=主 r=副，store=每片各自大小）
+GET _cat/shards/<index>?v&h=index,shard,prirep,state,store,node
+```
+
+### 2. 真实诊断结果（535 索引 / 3174 分片的集群）
+
+| 问题 | 现象 | 定性 |
+|---|---|---|
+| **日志小分片泛滥** | `t_spider_gat_log_*` 约 140 个日索引，每个 9主1副=18 片；大量索引一天只有几条文档（最少 2 条） | 约 2500 片，占全集群 80%，最大病根 |
+| **APM 空索引占位** | error/metric/profile/span/transaction 各 35 个，全 0 文档 | 175 索引白占 350 片，apm-server setup 自动创建 |
+| **单分片过大+无副本** | `t_trans_log-*` 每天 20 万文档、24~53GB 只有 1 主分片，部分日期 rep=0 | 写入单点、恢复慢、丢数据风险；数据挤在 2 台节点 |
+| **分布严重不均** | 一台 1522 片只有 9.4GB；另两台各 2 片 77GB | 小分片堆一台、大索引挤两台 |
+| **yellow + UNASSIGNED** | 最近 3 天 spider_gat yellow，6 片未分配 | `_cluster/allocation/explain` 查因 |
+| **订单索引墓碑高** | v2 多月 docs.deleted > docs.count（如 1017 存活 / 19.4 万删除） | 聚合表反复覆盖更新所致，force merge 治理 |
+
+**教训**：分片规划出问题的集群，病根通常不在业务核心索引，而在"没人管的日志索引"和"组件自动建的索引"。
+
+### 3. 处置方案（按优先级）
+
+```bash
+# P0 日志索引止血：新模板 1主1副（只对新索引生效）
+PUT _index_template/t_spider_gat_log
+{ "index_patterns": ["t_spider_gat_log_*"],
+  "template": { "settings": { "number_of_shards": 1, "number_of_replicas": 1 } } }
+# 历史：能删则删（先确认保留期），要留则 shrink（9→1 整除允许）
+PUT <index>/_settings { "index.blocks.write": true }
+POST <index>/_shrink/<index>-s
+{ "settings": { "index.number_of_shards": 1, "index.number_of_replicas": 1 } }
+# APM 确认未使用后删除，并停掉 apm-server 自动建索引，否则会长回来
+DELETE apm-7.17.16-*
+# 大索引：新模板分片数按节点数定（1→3），rep 统一为 1，rollover 控制单片 30GB
+```
+
+预期收益：清理 APM + spider_gat 后总分片 3174 → 约 500~600，cluster state、堆内存、yellow 一起缓解。
+
+### 4. 订单索引的设计结论（月峰值 6 万文档 / 单片最大 123MB / 全量约 2GB）
+
+- **1 主 1 副按月索引就是正解**，routing、双写两份索引、多分片全是过度设计；升级触发线：单片近 10GB 或月文档千万级再拆
+- 真正要做的四件事：
+  1. 模板补 settings：`refresh_interval: 5s`（降低段生成频率，缓解墓碑）、`codec: best_compression`
+  2. 老索引动态调 refresh：`PUT t_order_aggregate_v2_*/_settings {"refresh_interval":"5s"}`；分片数和 codec 老索引改不了
+  3. 老月索引只读 + force merge 清墓碑（见下）
+  4. 查询规范：详情走 `GET _doc/{order_no}` 不扇出；禁 from 深分页改 `search_after`；读写走别名
+- mapping 要点：ID 类字段（order_no/ticketNo/pnr/status）一律 `keyword`；金额用 `scaled_float`（scaling_factor=100）不用 float；只有全文检索字段用 text（中文需 IK 插件，先 `GET _cat/plugins` 确认）；写入用订单号做 `_id` 天然幂等覆盖
+- 按月 vs 按年：从零设计按年更精简（6 片 vs 46 片），但按月不是病，不值得专门 reindex 返工；若哪天因 mapping 变更本来就要 reindex，顺手合并成年索引
+
+### 5. force merge 清墓碑标准动作
+
+```bash
+PUT <index>/_settings { "index.blocks.write": true }        # 1. 确认无写入后禁写
+POST <index>/_forcemerge?max_num_segments=1&flush=true      # 2. 合并为1段，墓碑物理清除
+GET _cat/indices/<index>?v&h=index,docs.count,docs.deleted,store.size  # 3. 验证
+```
+
+注意：IO/CPU 密集，低峰执行、一次一个；合并需临时磁盘约一份索引大小；**只对不再写入的老索引做**，在写的索引做了白做；可每月初例行化或交给 ILM warm 阶段（readonly + forcemerge）。
+
+### 6. 分片数是谁定的？（三级优先级）
+
+```
+创建索引时显式指定  >  模板 settings  >  集群默认值（7.x = 1主1副）
+```
+
+- 排查顺序：先 `GET <index>/_settings?filter_path=**.number_of_shards` 看实际值，再对照模板；模板有值但实际不同 → 创建时被代码显式覆盖；模板为空 + 实际 1 → 集群默认值
+- **两代模板 API**：`_template`（旧版，7.17 仍兼容）与 `_index_template`（7.8+ 可组合）。生产排查两个都要查！本次订单索引就是旧版模板 + 写入自动创建（`action.auto_create_index` 默认 true）建出来的。两代同时匹配会叠加，改造时在原模板演进，不要新建另一代
+- ⚠️ **`PUT _template` 是整体覆盖不是增量合并**：必须全量携带原 mappings/aliases，只提交片段会清空字段定义
+- 模板只管"将来的新索引"；**主分片数创建后不可改**（只能 reindex/shrink/split），**副本数随时动态改**（`PUT <index>/_settings {"number_of_replicas":1}`）
+
+### 7. 概念辨析（这轮讨论最容易混的三点）
+
+**① 索引和分片是两个层级**：
+```
+集群 → 索引（逻辑表，按月/年建的是它）→ 分片（索引内部的物理切分）→ 落在节点上
+```
+分片总数 = Σ（每个索引的主分片数 × (1+副本数)）。按月建索引决定"多少张表"，分片配置决定"每张表切几块"，两者相乘。spider_gat 就是索引多 × 每索引 18 片，两维叠加爆掉。
+
+**② 单分片 10~30GB 是上限不是目标**：不是"没装满就浪费"，而是"超了才要拆"。判断浪费看分片数能否再少——订单 1主1副已是"可用+安全"的最小配置（主至少 1，副本去则丢冗余），107MB 无任何浪费；spider_gat 2 条文档 18 片才是浪费（8 个主分片白交固定房租）。
+**单分片大小 = pri.store.size ÷ pri**（_cat/indices 的 pri.store.size 是全部主分片之和；_cat/shards 的 store 才是每片各自大小）。
+
+**③ 节点数与分片数的关系**：
+- 分片是被分配到节点的单位，**1主1副的索引最多用 2 台节点**，集群扩到 10 台它也用不上——分片数决定单索引能用多少节点
+- 写入只走主分片（主→同步副本→返回），1 主分片索引写入瓶颈 = 单台节点
+- 单次查询在主/副间轮询 2 选 1；多节点并行发生在**跨多索引/多分片扇出**时（如别名查 23 个月 → 23 片散在 5 台并行 → 协调节点合并）
+- 所以"节点用不满"不是亏，小数据量索引 1主1副就是正解；量大再加分片，多节点才有用武之地
+
+**④ 主分片数 ≠ 节点数**："主分片 ≤ 节点数"是上限参考（避免单节点扛多个主分片、写入热点不均），不是必须凑满。分片数永远由数据量定：`主分片数 = 单索引数据量 ÷ 单分片目标(30GB)`。实例：`t_trans_log` 单日 24~53GB，5 节点集群也不该切 5 片（每片仅 5~10GB，为凑节点数多交固定开销），取 2~3 片（每片 18~27GB）刚好。单个索引用不满全部节点完全正常——3主3副散在 5 台，剩余容量由其他索引的分片填充，ES 保证的是**集群整体**均衡，不要求每个索引铺满所有节点（订单 1主1副只占 2 台同理）。
