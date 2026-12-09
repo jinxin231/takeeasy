@@ -1,7 +1,7 @@
 # 中间件核心技术与实战 · 学习笔记
 
 > 课程：极客时间《中间件核心技术与实战》丁威
-> 状态：目录已建立，正文待整理
+> 状态：进行中（基础篇 03～08 已整理）
 
 ## 目录结构
 
@@ -73,6 +73,7 @@
 - [用户故事｜愿做技术的追梦人](07-supplements/user-story-technology-dream/)
 - [大咖助阵｜高楼：我们应该如何学习中间件？](07-supplements/guest-how-to-learn-middleware/)
 - [结束语｜坚持不懈，越努力越幸运](07-supplements/closing/)
+- [期末测试｜来赴一场满分之约吧！](07-supplements/final-test/)
 
 ## 笔记模板
 
