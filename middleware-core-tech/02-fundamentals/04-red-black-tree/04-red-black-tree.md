@@ -66,7 +66,7 @@
 
 它不仅支持精确查找，还支持**前驱、后继和范围查询**，这是普通 HashMap 不具备的能力。
 
-#### 应用：一致性哈希环
+#### 应用一：一致性哈希环（RocketMQ `ConsistentHashRouter`）
 
 将节点按哈希值放到环上，查找目标 Key 时，沿顺时针找到第一个哈希值大于等于目标值的节点：
 
@@ -78,9 +78,177 @@ if (hash == null) {
 Node node = ring.get(hash);
 ```
 
+在 RocketMQ 的一致性哈希队列分配策略 `AllocateMessageQueueConsistentHash` 中，底层由 `org.apache.rocketmq.common.consistenthash.ConsistentHashRouter` 使用 `TreeMap` 构造哈希环，通过 `tailMap()` 完成 O(log n) 顺时针路由：
+
+```java
+public class ConsistentHashRouter<T extends Node> {
+    // Key = 虚拟节点 Hash 值，Value = 虚拟节点
+    private final SortedMap<Long, VirtualNode<T>> ring = new TreeMap<Long, VirtualNode<T>>();
+    private final HashFunction hashFunction;
+
+    public T routeNode(String objectKey) {
+        if (ring.isEmpty()) {
+            return null;
+        }
+        Long hashVal = hashFunction.hash(objectKey);
+        // O(log n) 查找所有 key >= hashVal 的子视图（顺时针方向节点）
+        SortedMap<Long, VirtualNode<T>> tailMap = ring.tailMap(hashVal);
+        // 有后继则取第一个；越过环尾则回绕到 ring.firstKey()
+        Long nodeHashVal = !tailMap.isEmpty() ? tailMap.firstKey() : ring.firstKey();
+        return ring.get(nodeHashVal).getPhysicalNode();
+    }
+}
+```
+
 `TreeMap` 的有序性恰好匹配这一需求。增加虚拟节点可以让数据分布更均匀；节点变化时，理论上只需迁移相邻区间内的一部分 Key。
 
 > RocketMQ 提供基于一致性哈希的队列分配策略，但消费队列默认常见的是平均分配策略，不能笼统表述为“RocketMQ 默认使用一致性哈希做负载均衡”。
+
+#### 应用二：RocketMQ 消费端快照 `ProcessQueue`
+
+在 RocketMQ Push 消费模式下，每个分配给消费者的 `MessageQueue` 在客户端内存中都对应一个 `ProcessQueue`（`org.apache.rocketmq.client.impl.consumer.ProcessQueue`），用来暂存**已拉取但尚未消费完成**的消息。它是 RocketMQ 源码中运用 `TreeMap` 最核心的场景。
+
+**1. 核心字段设计**
+
+```java
+public class ProcessQueue {
+    // TreeMap 非线程安全，使用读写锁保护并发读写
+    private final ReadWriteLock treeMapLock = new ReentrantReadWriteLock();
+    // 主缓存：Key = queueOffset（逻辑偏移量），Value = 消息体
+    private final TreeMap<Long, MessageExt> msgTreeMap = new TreeMap<Long, MessageExt>();
+    // 顺序消费专用临时容器：存放“正在被消费线程处理中”的消息
+    private final TreeMap<Long, MessageExt> consumingMsgOrderlyTreeMap = new TreeMap<Long, MessageExt>();
+    private volatile long queueOffsetMax = 0L;
+    private final AtomicLong msgCount = new AtomicLong();
+    private final AtomicLong msgSize = new AtomicLong();
+}
+```
+
+选用 `TreeMap` 而非 `HashMap` 或 `ArrayList`，是因为消费端同时需要**按 `queueOffset` 去重与全局有序、任意位置 O(log n) 删除、以及 O(log n) 取最小/最大偏移量**。
+
+**2. 四个关键源码用法**
+
+- **写入去重与自动保序（`putMessage`）**：拉取线程批量写入 `msgTreeMap.put(msg.getQueueOffset(), msg)`，既自动按偏移量升序排列，又天然防止重复拉取同一条消息，同时更新 `queueOffsetMax`。
+- **并发消费安全计算提交位点（`removeMessage`）**：并发消费时多线程乱序完成（例如拉了 `100, 101, 102`，`102` 先消费完但 `100` 仍在处理中），若直接把位点提交为 `103`，宕机重启就会丢失 `100` 和 `101`。源码利用 `msgTreeMap.firstKey()` 返回当前内存中**最小的未消费偏移量**：
+
+```java
+public long removeMessage(final List<MessageExt> msgs) {
+    long result = -1;
+    this.treeMapLock.writeLock().lockInterruptibly();
+    try {
+        if (!msgTreeMap.isEmpty()) {
+            // 默认返回值：若移除后树变空，说明全部消费完，位点推进到 max + 1
+            result = this.queueOffsetMax + 1;
+            for (MessageExt msg : msgs) {
+                MessageExt prev = msgTreeMap.remove(msg.getQueueOffset());
+                if (prev != null) {
+                    msgCount.decrementAndGet();
+                    msgSize.addAndGet(0 - msg.getBody().length);
+                }
+            }
+            // 只要树非空，就取当前最小未消费 offset，防止乱序提前提交位点导致丢消息
+            if (!msgTreeMap.isEmpty()) {
+                result = msgTreeMap.firstKey();
+            }
+        }
+    } finally {
+        this.treeMapLock.writeLock().unlock();
+    }
+    return result;
+}
+```
+
+- **消费端跨度流控防 OOM（`getMaxSpan`）**：若某条小 `offset` 长期卡死，后续消息不断拉取会导致内存积压和重启后大量重复消费。拉取前通过 `lastKey() - firstKey()` 检查跨度，超过 `consumeConcurrentlyMaxSpan`（默认 2000）即延迟拉取：
+
+```java
+public long getMaxSpan() {
+    this.treeMapLock.readLock().lockInterruptibly();
+    try {
+        if (!this.msgTreeMap.isEmpty()) {
+            return this.msgTreeMap.lastKey() - this.msgTreeMap.firstKey();
+        }
+    } finally {
+        this.treeMapLock.readLock().unlock();
+    }
+    return 0;
+}
+```
+
+- **顺序消费的有序取数、失败回滚与提交（`takeMessages` / `makeMessageToConsumeAgain` / `commit`）**：配合两棵红黑树实现严格 FIFO 与原位重试：
+
+```java
+// 1. 取消息：按最小 offset 弹出，移入“消费中”临时红黑树
+public List<MessageExt> takeMessages(final int batchSize) {
+    List<MessageExt> result = new ArrayList<MessageExt>(batchSize);
+    this.treeMapLock.writeLock().lockInterruptibly();
+    try {
+        for (int i = 0; i < batchSize; i++) {
+            Map.Entry<Long, MessageExt> entry = this.msgTreeMap.pollFirstEntry();
+            if (entry != null) {
+                result.add(entry.getValue());
+                consumingMsgOrderlyTreeMap.put(entry.getKey(), entry.getValue());
+            } else {
+                break;
+            }
+        }
+    } finally {
+        this.treeMapLock.writeLock().unlock();
+    }
+    return result;
+}
+
+// 2. 消费失败（SUSPEND_CURRENT_QUEUE_A_MOMENT）：放回主树，按 offset 自动归位到最前面重试
+public void makeMessageToConsumeAgain(List<MessageExt> msgs) {
+    this.treeMapLock.writeLock().lockInterruptibly();
+    try {
+        for (MessageExt msg : msgs) {
+            this.consumingMsgOrderlyTreeMap.remove(msg.getQueueOffset());
+            this.msgTreeMap.put(msg.getQueueOffset(), msg);
+        }
+    } finally {
+        this.treeMapLock.writeLock().unlock();
+    }
+}
+
+// 3. 消费成功：清空临时树，返回这批最大 offset + 1 作为提交位点
+public long commit() {
+    this.treeMapLock.writeLock().lockInterruptibly();
+    try {
+        Long offset = this.consumingMsgOrderlyTreeMap.lastKey();
+        msgCount.addAndGet(0 - this.consumingMsgOrderlyTreeMap.size());
+        for (MessageExt msg : this.consumingMsgOrderlyTreeMap.values()) {
+            msgSize.addAndGet(0 - msg.getBody().length);
+        }
+        this.consumingMsgOrderlyTreeMap.clear();
+        if (offset != null) {
+            return offset + 1;
+        }
+    } finally {
+        this.treeMapLock.writeLock().unlock();
+    }
+    return -1;
+}
+```
+
+**3. `TreeMap` 能力与 RocketMQ 工程问题对照**
+
+| `TreeMap`（红黑树）能力 | 对应方法 | RocketMQ 解决的工程问题 |
+|---|---|---|
+| 按 Key 有序 + 去重 | `put(offset, msg)` | 拉取的消息按 `queueOffset` 自动排序、幂等去重 |
+| O(log n) 查最小 Key | `firstKey()` | 并发消费乱序完成时，准确计算可安全提交的最小 `offset` |
+| O(log n) 查首尾差值 | `lastKey() - firstKey()` | 监控消费跨度 `getMaxSpan()`，触发本地限流防 OOM |
+| 有序弹出 + 按 Key 归位 | `pollFirstEntry()` + `put()` | 顺序消费按序取数，失败回滚自动归位到队首重试 |
+| O(log n) 范围查找后继 | `tailMap(hash).firstKey()` | 一致性哈希环顺时针路由到最近的虚拟节点 |
+
+#### TreeMap / 红黑树的其他经典应用场景
+
+- **JDK `HashMap` 链表树化**：JDK 8+ 在哈希冲突严重（桶内链表长度 ≥ 8 且数组容量 ≥ 64）时将链表转为红黑树，防止哈希碰撞攻击导致查询退化到 O(n)。
+- **Linux 内核核心结构**：
+  - **`epoll`（`eventpoll.rbr`）**：用红黑树管理所有注册的文件描述符（fd），保证增删查均为 O(log n) 并避免重复注册；
+  - **CFS 完全公平调度器**：以进程虚拟运行时间 `vruntime` 为 Key 组织红黑树，同时缓存最左节点指针 `rb_leftmost`，O(1) 选出下一个最该调度的进程；
+  - **虚拟内存管理（VMA）**：用红黑树维护进程的地址区间，加速缺页异常时的区间查找。
+- **区间映射与范围查询**：阶梯计费 / 权重区间路由 / IP 段归属查询（用 `floorEntry(val)` 直接命中所属区间）、日程/时间片冲突检测（用 `floorKey` / `ceilingKey` 查前后相邻时间段）。
+- **并发替代方案**：高并发读写且需要全局有序时，JDK 提供基于跳表的 `ConcurrentSkipListMap` 替代 `TreeMap`，避免红黑树旋转带来的全局锁竞争。
 
 ### 3. LinkedHashMap：哈希表 + 双向链表
 
@@ -98,13 +266,14 @@ LinkedHashMap 在 HashMap 节点基础上增加 `before`、`after` 指针，额�
 - **插入顺序**：默认，按节点加入顺序遍历；
 - **访问顺序**：构造时 `accessOrder=true`，`get` 等访问会将节点移到链表尾部。
 
-#### 用 LinkedHashMap 实现简易 LRU
+#### 用 LinkedHashMap 实现 LRU（源码级拆解）
 
 ```java
 class LruCache<K, V> extends LinkedHashMap<K, V> {
     private final int maxCapacity;
 
     LruCache(int maxCapacity) {
+        // accessOrder = true：按访问顺序维护双向链表
         super(16, 0.75f, true);
         this.maxCapacity = maxCapacity;
     }
@@ -116,13 +285,85 @@ class LruCache<K, V> extends LinkedHashMap<K, V> {
 }
 ```
 
-核心语义：
+**1. 为什么几行代码就能实现 O(1) 的 LRU？—— `HashMap` 的三个回调钩子**
 
-- 最近访问的节点移到尾部；
-- 头部是最近最少使用的节点；
-- 插入后若 `size() > maxCapacity`，删除头节点。
+`LinkedHashMap` 内部定义了继承自 `HashMap.Node` 的节点类，并维护链表头尾指针：
 
-注意应使用 `>` 而不是 `>=`：达到容量上限并不等于已经超限。该实现也**不是线程安全的**，不能直接暴露给并发读写场景。
+```java
+static class Entry<K, V> extends HashMap.Node<K, V> {
+    Entry<K, V> before, after; // 双向链表指针
+    Entry(int hash, K key, V value, Node<K, V> next) {
+        super(hash, key, value, next);
+    }
+}
+
+transient LinkedHashMap.Entry<K, V> head; // 最老节点（LRU 淘汰点）
+transient LinkedHashMap.Entry<K, V> tail; // 最新节点（最近插入或访问）
+```
+
+`HashMap` 早已在 `putVal()` / `removeNode()` 中预留了三个空方法钩子，`LinkedHashMap` 通过重写它们驱动整个 LRU 闭环：
+
+```java
+// 1. 读操作：查到节点后，若开启 accessOrder，立刻触发 afterNodeAccess 移到队尾
+public V get(Object key) {
+    Node<K, V> e;
+    if ((e = getNode(hash(key), key)) == null)
+        return null;
+    if (accessOrder)
+        afterNodeAccess(e);
+    return e.value;
+}
+
+// 2. 钩子一：访问或更新已有节点时，O(1) 摘除并挂到双向链表尾部 tail
+void afterNodeAccess(Node<K, V> e) {
+    LinkedHashMap.Entry<K, V> last;
+    if (accessOrder && (last = tail) != e) {
+        LinkedHashMap.Entry<K, V> p = (LinkedHashMap.Entry<K, V>) e,
+                b = p.before, a = p.after;
+        p.after = null;
+        if (b == null) head = a;
+        else b.after = a;
+        if (a != null) a.before = b;
+        else last = b;
+        if (last == null) head = p;
+        else { p.before = last; last.after = p; }
+        tail = p;
+        ++modCount;
+    }
+}
+
+// 3. 钩子二：put 新节点末尾调用，询问是否淘汰最老节点 head
+void afterNodeInsertion(boolean evict) {
+    LinkedHashMap.Entry<K, V> first;
+    if (evict && (first = head) != null && removeEldestEntry(first)) {
+        K key = first.key;
+        // 同时从哈希桶删除，并触发钩子三 afterNodeRemoval(e) 从双向链表解链
+        removeNode(hash(key), key, null, false, true);
+    }
+}
+```
+
+完整语义链条：
+- `get(k)` 或 `put` 覆盖已有 key → `afterNodeAccess` 把节点移到 `tail`；
+- `put` 新 key → `newNode` 通过 `linkNodeLast` 挂到 `tail`，随后 `afterNodeInsertion` 检查 `removeEldestEntry(head)`，超限时删除 `head`（最久未使用节点）。
+
+> 注意淘汰条件应使用 `>` 而不是 `>=`：达到容量上限并不等于已经超限。
+
+**2. 开源框架用法与高并发下的局限**
+
+- **MyBatis 二级缓存 `LruCache`**（`org.apache.ibatis.cache.decorators.LruCache`）：内部包装一个 `accessOrder=true` 的 `LinkedHashMap`，在 `removeEldestEntry` 中记录待淘汰的 `eldestKey`，由外层缓存装饰器（如 `SynchronizedCache`）保证并发安全。
+- **Dubbo `LRUCache`**：继承 `LinkedHashMap` 并在 `get` / `put` / `remove` 上加 `ReentrantLock`。
+- **为什么 Caffeine / Guava Cache 等高并发本地缓存不直接用 `LinkedHashMap`？**
+  在 `accessOrder=true` 模式下，**连 `get()` 读操作都会修改双向链表指针和 `modCount`**，即“读也是写”——哪怕换用 `ReadWriteLock` 也无法读写并发，高并发下锁竞争极严重。因此工业级本地缓存通常改用：
+  - **Caffeine**：用环形缓冲区（RingBuffer）记录读访问，异步批量更新淘汰队列（W-TinyLFU）；
+  - **Guava Cache**：分段锁（Segment）减小锁粒度；
+  - **Redis**：避免维护全局链表开销，采用**近似 LRU**（随机采样若干 Key 淘汰最久未访问者）。
+
+#### LinkedHashMap 的其他经典应用场景
+
+- **保持插入顺序的 KV 容器（默认 `accessOrder=false`）**：JSON 序列化/反序列化保序（如 Jackson `ObjectNode` 默认底层就是 `LinkedHashMap`）、HTTP Header / URL 参数 / SQL 字段按声明顺序输出。
+- **FIFO 固定容量缓存**：保持默认 `accessOrder=false` 并重写 `removeEldestEntry`，即可实现先进先出（FIFO）淘汰缓存。
+- **有序去重**：`LinkedHashSet` 底层直接基于 `LinkedHashMap`，常用于在去重的同时保留元素首次出现的顺序。
 
 ### 4. PriorityQueue：数组实现的二叉堆
 
@@ -162,9 +403,9 @@ class LruCache<K, V> extends LinkedHashMap<K, V> {
 
 这里应称为“维护堆结构”，不是每次插入都执行完整“堆排序”。
 
-### 5. 应用：定时任务为什么需要最小堆
+### 5. 应用：定时任务为什么需要最小堆（`ScheduledThreadPoolExecutor` 源码拆解）
 
-`ScheduledThreadPoolExecutor` 使用延迟工作队列，内部以堆组织任务，任务触发时间越早，越靠近堆顶：
+`ScheduledThreadPoolExecutor` 使用延迟工作队列，内部以最小堆组织任务，任务触发时间（`time`）越早，越靠近堆顶：
 
 ```text
 提交任务 → 计算下次触发时间 → 按触发时间入堆
@@ -176,6 +417,120 @@ class LruCache<K, V> extends LinkedHashMap<K, V> {
 只检查堆顶即可，因为堆顶就是最早到期的任务。新提交一个更早任务时，还需要唤醒等待线程重新计算等待时间。
 
 > 原文在此处的时间大小关系写反了：**到期条件应为 `triggerTime <= now`，未到期条件才是 `triggerTime > now`。**
+
+#### 源码深挖：为什么 `ScheduledThreadPoolExecutor` 自己写了 `DelayedWorkQueue`，而不直接复用 `PriorityQueue`？
+
+很多资料会笼统地说 `ScheduledThreadPoolExecutor` 使用了 `PriorityQueue`。严格从源码看，JDK 的 `DelayQueue` 内部确实直接组合了一个 `PriorityQueue`，但 **`ScheduledThreadPoolExecutor` 并没有直接复用 `PriorityQueue` 或 `DelayQueue`**，而是参考二叉最小堆原理，定制实现了静态内部类 **`DelayedWorkQueue`**（底层也是数组 `RunnableScheduledFuture<?>[] queue`）。
+
+核心原因是做了两项针对高并发定时调度的关键优化：
+
+**1. 引入 `heapIndex`，把任务取消/删除从 O(n) 降到 O(log n)**
+
+普通 `PriorityQueue.remove(Object)` 需要从下标 0 开始线性扫描数组找到目标元素（O(n)）。定时任务场景经常发生 `future.cancel()`（如 RPC 请求收到响应后取消超时检测任务），如果每次取消都是 O(n)，任务多时性能会急剧恶化。
+
+`ScheduledFutureTask` 内部增加了一个 **`int heapIndex`** 字段，每次 `siftUp` / `siftDown` 调整堆位置时都会同步更新它的下标：
+
+```java
+// DelayedWorkQueue 内部：移动节点时顺带记录实时数组下标
+private void setIndex(RunnableScheduledFuture<?> f, int idx) {
+    if (f instanceof ScheduledFutureTask)
+        ((ScheduledFutureTask<?>) f).heapIndex = idx;
+}
+
+// 取消任务时 O(1) 定位下标 + O(log n) 堆调整，避免 O(n) 线性扫描
+public boolean remove(Object x) {
+    final ReentrantLock lock = this.lock;
+    lock.lock();
+    try {
+        int i = indexOf(x); // 若是 ScheduledFutureTask，直接读 ((ScheduledFutureTask) x).heapIndex！
+        if (i < 0)
+            return false;
+        setIndex(queue[i], -1);
+        int s = --size;
+        RunnableScheduledFuture<?> replacement = queue[s];
+        queue[s] = null;
+        if (s != i) {
+            siftDown(i, replacement);
+            if (queue[i] == replacement)
+                siftUp(i, replacement);
+        }
+        return true;
+    } finally {
+        lock.unlock();
+    }
+}
+```
+
+**2. Leader-Follower 等待模式，避免多线程“惊群效应”**
+
+多个工作线程同时调用 `take()` 等待堆顶到期时，如果所有线程都执行 `awaitNanos(delay)`，到期瞬间所有线程都会被同时唤醒去争抢同一个堆顶任务，造成大量无效上下文切换。
+
+`DelayedWorkQueue` 用一个 `private Thread leader = null` 字段解决这一问题：
+
+```java
+// 入队：若新任务比原堆顶更早到期（成了新堆顶 queue[0]），清空 leader 并唤醒等待线程
+public boolean offer(Runnable x) {
+    RunnableScheduledFuture<?> e = (RunnableScheduledFuture<?>) x;
+    final ReentrantLock lock = this.lock;
+    lock.lock();
+    try {
+        int i = size;
+        if (i >= queue.length)
+            grow();
+        size = i + 1;
+        if (i == 0) {
+            queue[0] = e;
+            setIndex(e, 0);
+        } else {
+            siftUp(i, e);
+        }
+        // 新任务成为堆顶：说明有更早到期的任务到来，必须唤醒重新计算等待时间
+        if (queue[0] == e) {
+            leader = null;
+            available.signal();
+        }
+    } finally {
+        lock.unlock();
+    }
+    return true;
+}
+
+// 出队：Leader-Follower 模式等待堆顶到期
+public RunnableScheduledFuture<?> take() throws InterruptedException {
+    final ReentrantLock lock = this.lock;
+    lock.lockInterruptibly();
+    try {
+        for (;;) {
+            RunnableScheduledFuture<?> first = queue[0];
+            if (first == null) {
+                available.await(); // 队列为空，无限等待
+            } else {
+                long delay = first.getDelay(NANOSECONDS);
+                if (delay <= 0L)
+                    return finishPoll(first); // 已到期：弹出堆顶，末尾补位并 siftDown
+                first = null; // 释放引用，等待期间避免阻塞 GC
+                if (leader != null) {
+                    available.await(); // 已有 leader 盯着堆顶，其余线程只需无限等待
+                } else {
+                    Thread thisThread = Thread.currentThread();
+                    leader = thisThread;
+                    try {
+                        available.awaitNanos(delay); // 仅 leader 精确等待到堆顶到期
+                    } finally {
+                        if (leader == thisThread)
+                            leader = null;
+                    }
+                }
+            }
+        }
+    } finally {
+        // 当前线程拿到任务离开前，若队列非空且无 leader，唤醒下一个线程接任 leader
+        if (leader == null && queue[0] != null)
+            available.signal();
+        lock.unlock();
+    }
+}
+```
 
 #### 延伸：海量定时任务为什么会从最小堆演进到时间轮？
 
@@ -191,6 +546,18 @@ class LruCache<K, V> extends LinkedHashMap<K, V> {
 | 适用规模 | 中小规模定时任务 | 海量连接超时、延迟消息等高频增删场景 |
 
 联动阅读：[mq-deep-dive 29 讲：延迟消息实现](../../../mq-deep-dive/04-features/29-delayed-messages-implementation/29-delayed-messages-implementation.md)。
+
+#### PriorityQueue / 二叉堆的其他经典应用场景
+
+- **延迟队列 `DelayQueue` 与 `java.util.Timer`**：JDK `DelayQueue` 底层直接组合 `PriorityQueue` + `ReentrantLock` + Leader-Follower，常用于单机延迟消息、缓存过期清理、连接超时关闭；Kafka 多级时间轮底层也用 `DelayQueue` 驱动非空桶推进，避免空转。
+- **海量数据 Top-K 与动态数据流中位数**：
+  - 求 N 条数据的前 K 大元素：维护一个**大小为 K 的最小堆**，比堆顶大就替换并下沉，时间复杂度 O(N log K)，空间仅 O(K)，远优于全量排序；
+  - 动态数据流求中位数：用**大顶堆（存较小的一半）+ 小顶堆（存较大的一半）**组成对顶堆，插入 O(log n)，取中位数 O(1)。
+- **多路归并（K-Way Merge）**：
+  - **分库分表排序归并**：如 ShardingSphere 的流式归并 `OrderByStreamMergedResult` 直接用 `PriorityQueue` 持有各分片结果集游标，每次 `poll()` 弹出当前最小记录再推入该分片下一条，避免把所有分片数据全量加载到内存；
+  - **存储引擎与外部排序**：LSM-Tree（RocksDB / HBase）Compaction 合并多个有序 SSTable、磁盘大文件外部归并排序。
+- **图算法与寻路**：Dijkstra 最短路径、Prim 最小生成树、A* 寻路算法，用最小堆每次 O(log V) 取出当前代价最小的待扩展节点。
+- **带优先级任务调度与哈夫曼编码**：`PriorityBlockingQueue` 实现高优先级告警/VIP 订单插队消费；压缩算法（如 Gzip/DEFLATE）构造哈夫曼树时反复从最小堆弹出频率最小的两棵子树合并。
 
 ---
 
@@ -259,7 +626,7 @@ class LruCache<K, V> extends LinkedHashMap<K, V> {
 - **LRU 淘汰条件是 `size() > maxCapacity`**，并注意访问顺序模式下 `get` 会修改链表结构。
 - **定时调度关注堆顶，不扫描全部任务**；新任务更早到期时必须能唤醒等待线程。
 - **堆适合极值，不适合搜索任意元素**：`contains` 和按值删除仍是 O(n)。
-- **这些集合默认都不是线程安全容器**，并发使用要重新选择同步或并发实现。
+- **这些集合默认都不是线程安全容器**，并发使用要重新选择同步或并发实现（例如 RocketMQ `ProcessQueue` 使用 `ReentrantReadWriteLock` 保护内部的 `TreeMap`）。
 
 ---
 
