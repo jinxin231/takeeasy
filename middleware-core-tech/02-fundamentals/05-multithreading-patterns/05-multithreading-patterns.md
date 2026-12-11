@@ -1,7 +1,7 @@
 # 05 多线程：多线程编程有哪些常见的设计模式？
 
 > 来源：[极客时间《中间件核心技术与实战》丁威（基础篇 05）](https://time.geekbang.org/column/article/531250)
-> 整理日期：2026-12-09
+> 整理日期：2026-12-09｜加餐讨论：2026-12-11
 
 ---
 
@@ -338,3 +338,61 @@ BlockingQueue<Bread> warehouse = new ArrayBlockingQueue<>(capacity);
 ### Q4：面试中如何概括本讲？
 
 > 多线程设计的核心是资源复用和协作边界。线程池通过 while 加阻塞队列复用线程，阻塞队列通过锁和条件变量完成等待唤醒；Future 将异步任务抽象为结果凭证，生产者消费者通过队列解耦。生产上必须补全生命周期和容量治理：用中断协作停止、用有界队列和背压防积压、用 Semaphore 控制并发，并保证许可只释放一次。真正难的不是启动线程，而是让系统在过载和故障时仍可控。
+
+---
+
+## 五、加餐讨论：学习答疑与源码演进补充（2026-12-11）
+
+### 1. 阻塞队列、`LinkedBlockingQueue` 与 Canal / 面包仓库的统一模型
+
+**阻塞队列（`BlockingQueue`）= 线程安全的队列 + 自动等待/唤醒机制**：
+- 队列满时，调用 `put(x)` 的**调用者线程会被阻塞（停在 `put()` 这一行）**，直到有消费者取走数据腾出空位；
+- 如果不想让调用者死等，可用 `offer(x)`（满时立刻返回 `false`）或 `offer(x, timeout, unit)`（限时等待）；
+- `LinkedBlockingQueue` 底层为单向链表 + `putLock`/`takeLock` 双锁分离（吞吐高于单锁 `ArrayBlockingQueue`），但**无参构造默认容量为 `Integer.MAX_VALUE`**，生产必须显式传容量。
+
+**Canal 增量同步与面包仓库本质是同一个模型**：
+- Canal 线程（生产者）→ 有界阻塞队列（缓冲/仓库）→ 写 MQ 线程（消费者）；
+- 队列满时 Canal 线程阻塞在 `put()`，**binlog 同步会暂停但不会丢数据**（MySQL binlog 持久化在磁盘且位点未前移，队列腾空后从原位点续拉）；唯一边界是暂停时长不能超过 MySQL 的 `binlog_expire_logs_seconds`，因此生产必须配同步延迟告警。
+
+### 2. `while (count.get() == capacity)` 唤醒后到底执行哪一行？
+
+```java
+1  putLock.lockInterruptibly();
+2  try {
+3      while (count.get() == capacity) {   // ← ⑤ 跳回这里重新检查！
+4          notFull.await();                // ← ① 释放锁并睡觉
+5                                          // ← ② 被 signal 唤醒后，先在 await() 内重新抢到 putLock
+6                                          // ← ③ 抢到锁后 await() 返回
+7      }                                   // ← ④ while 循环结束，自动跳回第 3 行
+8      enqueue(node);                      // ← ⑥ 确认真的未满才入队
+```
+
+关键在于**“被唤醒 ≠ 立刻拿到锁”**：如果线程 A 唤醒到重新抢锁的间隙里，线程 B 抢先拿到锁把队列又塞满了，写成 `if` 会直接执行第 8 行导致超容；写成 `while` 才会跳回第 3 行重检（同时防操作系统虚假唤醒）。
+
+### 3. 线程池“while + 阻塞队列”复用的核心源码轮廓
+
+平时调用 `executor.submit()` 看不到循环，但 `ThreadPoolExecutor.runWorker()` 剥去外壳后核心就是 5 行：
+
+```java
+while (task != null || (task = getTask()) != null) {
+    task.run();
+    task = null;
+}
+```
+
+- **核心线程**在 `getTask()` 里调用 `workQueue.take()`：队列空时阻塞睡觉、不退出 `while`，线程长期存活复用；
+- **非核心线程**调用 `workQueue.poll(keepAliveTime)`：超时拿不到任务返回 `null`，退出 `while`，线程自然销毁回收。
+
+### 4. `CountDownLatch(1)` vs `FutureTask` vs `CompletableFuture`（含 RocketMQ 源码演进）
+
+| 对比维度 | `FutureTask`（JDK 5） | `CountDownLatch(1) + volatile` | `CompletableFuture`（JDK 8+） |
+|---|---|---|---|
+| **取结果方式** | 只能阻塞 `get()` | 只能阻塞 `await()` | 既可 `get()`，更支持**非阻塞回调**（`thenAccept` / `thenApply`） |
+| **谁写结果** | 绑定 `Callable` 自己 `run()` 完写（`set()` 为 `protected`） | 外部线程直接写结果 + `countDown()` | 既可 `supplyAsync`，也可空建对象由**外部线程 `complete(val)`** |
+| **编排与异常** | 无内置编排；`get()` 抛 `ExecutionException` | 无编排、无异常封装 | `thenCombine` / `allOf` / `anyOf` / `exceptionally` / `orTimeout` |
+
+**两个关键辨析**：
+1. **批量刷盘不是 `CountDownLatch` 带来的**：RocketMQ 的组提交（GroupCommit）靠的是“外部 List 攒批 + 单后台刷盘线程一次 `fsync`”，请求对象只需要一个“可由外部线程批量塞结果并唤醒”的凭证；`FutureTask` 不顺手是因为它把任务执行与结果凭证强绑定，且带了一整套用不上的通用状态机。
+2. **与 `CompletableFuture` 相比，`CountDownLatch(1)` 并无成本优势**：两者开销在同一量级，而 `CompletableFuture` 还多了非阻塞回调能力。RocketMQ 早期用 `CountDownLatch` 是因为诞生于 JDK 6/7 时代；升级 JDK 8 后（4.7+ / 5.x），官方已将 `GroupCommitRequest` 重构为 **`CompletableFuture<PutMessageStatus>`**。
+
+> **面试答法（“如何理解与实现 Future 模式？”）**：先讲清思想（异步提交 + 先拿凭证 + 按需阻塞或回调取结果），再分两层答实现——**工程实战**直接用 `CompletableFuture`（显式传自定义业务线程池 + 配超时）；**底层原理**只需 `volatile` 结果字段 + `CountDownLatch(1)`（或 `wait/notify`）即可手写极简 Future。

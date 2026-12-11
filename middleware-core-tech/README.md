@@ -1,7 +1,7 @@
 # 中间件核心技术与实战 · 学习笔记
 
 > 课程：极客时间《中间件核心技术与实战》丁威
-> 状态：进行中（基础篇 03～08、定时调度 20～22 已整理）
+> 状态：进行中（全局认知篇 01～02、基础篇 03～08、消息中间件 13～19、定时调度 20～22 已整理）
 
 ## 目录结构
 
@@ -24,8 +24,8 @@
 
 ### 全局认知篇
 
-- [01｜中间件生态（上）：有哪些类型的中间件？](01-overview/01-middleware-ecosystem-types/)
-- [02｜中间件生态（下）：同类型的中间件如何进行选型？](01-overview/02-middleware-selection/)
+- [01｜中间件生态（上）：有哪些类型的中间件？](01-overview/01-middleware-ecosystem-types/01-middleware-ecosystem-types.md)
+- [02｜中间件生态（下）：同类型的中间件如何进行选型？](01-overview/02-middleware-selection/02-middleware-selection.md)
 
 ### 基础篇
 

@@ -1,0 +1,730 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MySQL 两阶段提交与双 1 配置的持久性</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #172033;
+    --muted: #5c667a;
+    --line: #dce3ec;
+    --panel: #ffffff;
+    --page: #f4f7fb;
+    --blue: #2563eb;
+    --blue-soft: #eaf1ff;
+    --green: #15803d;
+    --green-soft: #eaf8ef;
+    --red: #c73535;
+    --red-soft: #fff0ef;
+    --yellow: #936300;
+    --yellow-soft: #fff7d6;
+    --gray-soft: #f1f4f8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 22px;
+    background: var(--page);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.55;
+  }
+  button, select, input { font: inherit; }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  .hero {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 16px;
+  }
+  h1 { margin: 0 0 6px; font-size: clamp(24px, 3vw, 34px); line-height: 1.25; letter-spacing: -.02em; }
+  h2 { margin: 0; font-size: 20px; }
+  h3 { margin: 0; font-size: 17px; }
+  p { margin: 0; }
+  .subtitle { color: var(--muted); max-width: 760px; }
+  .preset {
+    flex: 0 0 auto;
+    border: 0;
+    border-radius: 12px;
+    padding: 13px 18px;
+    background: var(--blue);
+    color: white;
+    font-weight: 750;
+    cursor: pointer;
+    box-shadow: 0 5px 14px rgba(37, 99, 235, .22);
+  }
+  .preset:hover { background: #1d4ed8; }
+  .preset:focus-visible, select:focus-visible, input:focus-visible + span {
+    outline: 3px solid #93b4ff;
+    outline-offset: 2px;
+  }
+  .notice {
+    border: 1px solid #cbdaf5;
+    background: #edf4ff;
+    color: #334c74;
+    border-radius: 12px;
+    padding: 11px 14px;
+    margin-bottom: 16px;
+    font-size: 14px;
+  }
+  .preset-banner {
+    margin-bottom: 16px;
+    padding: 12px 15px;
+    border: 1px solid #86cfa0;
+    border-radius: 12px;
+    background: var(--green-soft);
+    color: #116431;
+  }
+  .preset-banner[hidden] { display: none; }
+  .preset-banner strong { display: block; font-size: 16px; }
+  .preset-banner small { display: block; margin-top: 2px; color: #356a47; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px;
+    margin-bottom: 16px;
+    box-shadow: 0 2px 8px rgba(27, 39, 61, .035);
+  }
+  .section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .section-head .hint { color: var(--muted); font-size: 13px; }
+  .controls {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .control {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 13px;
+    background: #fbfcfe;
+  }
+  .control.crash-control { grid-column: 1 / -1; }
+  .control-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  .control label.main-label, .control .main-label { font-weight: 700; }
+  output {
+    color: var(--blue);
+    background: var(--blue-soft);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 13px;
+    font-weight: 750;
+    white-space: nowrap;
+  }
+  select {
+    width: 100%;
+    border: 1px solid #bdc9d8;
+    border-radius: 9px;
+    background: white;
+    color: var(--ink);
+    padding: 9px 10px;
+    cursor: pointer;
+  }
+  .control-desc { display: block; color: var(--muted); font-size: 13px; margin-top: 7px; min-height: 20px; }
+  .crash-options {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .crash-options label { cursor: pointer; }
+  .crash-options input { position: absolute; opacity: 0; pointer-events: none; }
+  .crash-options span {
+    display: block;
+    text-align: center;
+    padding: 9px 6px;
+    border: 1px solid #c7d1df;
+    border-radius: 9px;
+    background: white;
+    color: #445069;
+    font-weight: 650;
+  }
+  .crash-options input:checked + span {
+    color: #9c2f2f;
+    border-color: #e77b73;
+    background: var(--red-soft);
+    box-shadow: inset 0 0 0 1px #e77b73;
+  }
+  .timeline-track {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .stage {
+    position: relative;
+    min-height: 154px;
+    border: 2px solid var(--line);
+    border-radius: 13px;
+    padding: 13px;
+    background: #fbfcfe;
+    transition: border-color .18s, opacity .18s;
+  }
+  .stage:not(:last-child)::after {
+    content: "→";
+    position: absolute;
+    right: -15px;
+    top: 59px;
+    width: 14px;
+    text-align: center;
+    color: #8793a7;
+    font-weight: 800;
+  }
+  .stage.pending { opacity: .53; border-style: dashed; }
+  .stage.disk { border-color: #73a1f5; background: #f5f8ff; }
+  .stage.os { border-color: #e5b84e; background: #fffaf0; }
+  .stage.memory { border-color: #aab4c2; background: #f7f8fa; }
+  .stage.ack { border-color: #69bd88; background: #f3fbf6; }
+  .stage.crash-here { box-shadow: 0 0 0 3px rgba(199, 53, 53, .12); }
+  .stage-top { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .stage-num {
+    display: inline-grid;
+    place-items: center;
+    width: 25px;
+    height: 25px;
+    border-radius: 50%;
+    background: #e7ecf3;
+    color: #455169;
+    font-size: 13px;
+    font-weight: 800;
+  }
+  .stage-title { font-weight: 750; font-size: 15px; }
+  .stage-state { font-size: 14px; font-weight: 700; }
+  .stage-state .icon { display: inline-block; width: 23px; font-size: 18px; vertical-align: -1px; }
+  .stage-note { display: block; margin-top: 7px; color: var(--muted); font-size: 12px; }
+  .crash-tag {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: -13px;
+    padding: 3px 5px;
+    text-align: center;
+    border-radius: 7px;
+    background: var(--red);
+    color: white;
+    font-size: 12px;
+    font-weight: 750;
+    box-shadow: 0 2px 5px rgba(120, 25, 25, .18);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-top: 24px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .legend span { white-space: nowrap; }
+  .result-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .result-card {
+    border: 1px solid var(--line);
+    border-left-width: 5px;
+    border-radius: 12px;
+    padding: 14px;
+    min-height: 146px;
+  }
+  .result-card.safe { background: var(--green-soft); border-color: #8bcda2; }
+  .result-card.danger { background: var(--red-soft); border-color: #e59a94; }
+  .result-card.warn { background: var(--yellow-soft); border-color: #e2bf58; }
+  .result-label { color: var(--muted); font-size: 13px; font-weight: 650; }
+  .result-value { display: block; margin: 4px 0 7px; font-size: 21px; line-height: 1.3; }
+  .safe .result-value { color: var(--green); }
+  .danger .result-value { color: var(--red); }
+  .warn .result-value { color: var(--yellow); }
+  .result-detail { font-size: 14px; color: #3e495b; }
+  .evidence {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .chip {
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 13px;
+    font-weight: 700;
+    background: var(--gray-soft);
+    color: #5b6575;
+  }
+  .chip.yes { color: #116431; background: #dff3e6; }
+  .chip.no { color: #8f3434; background: #fde5e3; }
+  .rule-box {
+    margin-top: 12px;
+    border-radius: 10px;
+    background: #f3f6fa;
+    padding: 11px 13px;
+    font-size: 14px;
+  }
+  .rule-box strong { color: #294b82; }
+  .explanation { margin-top: 10px; font-size: 15px; }
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .compare-card {
+    border: 2px solid var(--line);
+    border-radius: 13px;
+    padding: 15px;
+    background: #fbfcfe;
+  }
+  .compare-card.safe { border-color: #85c79e; background: #f5fcf7; }
+  .compare-card.danger { border-color: #e69d97; background: #fff8f7; }
+  .compare-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .config-name { font-size: 18px; font-weight: 800; }
+  .config-values { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .compare-badge { border-radius: 999px; padding: 3px 10px; font-weight: 800; font-size: 14px; white-space: nowrap; }
+  .safe .compare-badge { background: #d9f1e1; color: var(--green); }
+  .danger .compare-badge { background: #f9dedb; color: var(--red); }
+  .compare-rows { margin: 13px 0 0; display: grid; gap: 6px; font-size: 14px; }
+  .compare-row { display: flex; justify-content: space-between; gap: 10px; border-top: 1px solid rgba(100, 116, 139, .14); padding-top: 6px; }
+  .compare-row span:first-child { color: var(--muted); }
+  .compare-row strong { text-align: right; }
+  .compare-rule { margin-top: 11px; font-size: 13px; color: #455169; }
+  .compare-insight {
+    margin-top: 13px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--yellow-soft);
+    color: #73520a;
+    font-size: 14px;
+  }
+  .footnote { color: var(--muted); font-size: 12px; margin-top: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .94em; }
+  @media (max-width: 800px) {
+    body { padding: 14px; }
+    .hero { flex-direction: column; }
+    .preset { width: 100%; }
+    .result-grid { grid-template-columns: 1fr; }
+    .result-card { min-height: 0; }
+    .timeline-track { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 12px; }
+    .stage:not(:last-child)::after { display: none; }
+    .stage { min-height: 145px; }
+  }
+  @media (max-width: 560px) {
+    .controls, .compare-grid { grid-template-columns: 1fr; }
+    .control.crash-control { grid-column: auto; }
+    .crash-options { grid-template-columns: repeat(2, 1fr); }
+    .timeline-track { grid-template-columns: 1fr; }
+    .stage { min-height: 125px; }
+    .section-head { align-items: flex-start; flex-direction: column; gap: 4px; }
+    .control-top { align-items: flex-start; flex-direction: column; }
+  }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="hero">
+    <div>
+      <h1>两阶段提交与“双 1”持久性</h1>
+      <p class="subtitle">拖动配置、选择掉电时刻，观察 redo 与 binlog 是否真正落盘，以及崩溃恢复后的事务与主从状态。</p>
+    </div>
+    <button class="preset" id="preset" type="button">🛡 一键设为“双 1”</button>
+  </header>
+
+  <div class="notice">
+    <strong>崩溃假设：</strong>模拟<strong>整台机器突然掉电 / 操作系统崩溃</strong>，且周期 fsync 尚未发生；内存与 OS 缓存都会丢失。对 <code>sync_binlog=N</code>，按当前提交尚未触发批次 fsync 计算。若只是 mysqld 进程退出，OS 缓存通常仍在，结论会不同。
+  </div>
+
+  <div class="preset-banner" id="presetBanner" hidden role="status">
+    <strong>✓ 双 1 已启用：任何崩溃点都不丢已提交事务。</strong>
+    <small>这里“已提交”指阶段 4 已向客户端返回成功；若阶段 1 后就掉电，当前事务从未提交成功，会按“PREPARE + 无 binlog”回滚。</small>
+  </div>
+
+  <section class="panel" aria-labelledby="controlsTitle">
+    <div class="section-head">
+      <h2 id="controlsTitle">1. 设置持久性参数与崩溃点</h2>
+      <span class="hint">默认案例：binlog 已写入 OS 缓存，但尚未 fsync</span>
+    </div>
+    <div class="controls">
+      <div class="control">
+        <div class="control-top">
+          <label class="main-label" for="redo">InnoDB redo 刷盘策略</label>
+          <output id="redoValue" for="redo">当前值：1</output>
+        </div>
+        <select id="redo" aria-describedby="redoDesc">
+          <option value="0">innodb_flush_log_at_trx_commit = 0</option>
+          <option value="1" selected>innodb_flush_log_at_trx_commit = 1</option>
+          <option value="2">innodb_flush_log_at_trx_commit = 2</option>
+        </select>
+        <span class="control-desc" id="redoDesc"></span>
+      </div>
+      <div class="control">
+        <div class="control-top">
+          <label class="main-label" for="sync">Server binlog 刷盘策略</label>
+          <output id="syncValue" for="sync">当前值：0</output>
+        </div>
+        <select id="sync" aria-describedby="syncDesc">
+          <option value="0" selected>sync_binlog = 0（不主动 fsync）</option>
+          <option value="1">sync_binlog = 1（每次提交 fsync）</option>
+          <option value="10">sync_binlog = N（N = 10，攒批）</option>
+          <option value="100">sync_binlog = N（N = 100，攒批）</option>
+        </select>
+        <span class="control-desc" id="syncDesc"></span>
+      </div>
+      <div class="control crash-control">
+        <div class="control-top">
+          <span class="main-label" id="crashLabel">选择整机掉电的位置</span>
+          <output id="crashValue">当前：阶段 2 后</output>
+        </div>
+        <div class="crash-options" role="radiogroup" aria-labelledby="crashLabel">
+          <label><input type="radio" name="crash" value="1"><span>阶段 1 后崩溃</span></label>
+          <label><input type="radio" name="crash" value="2" checked><span>阶段 2 后崩溃</span></label>
+          <label><input type="radio" name="crash" value="3"><span>阶段 3 后崩溃</span></label>
+          <label><input type="radio" name="crash" value="4"><span>阶段 4 后崩溃</span></label>
+        </div>
+        <span class="control-desc">崩溃点越靠后，只表示执行到了更多阶段；是否持久仍由两个参数决定。</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="timelineTitle">
+    <div class="section-head">
+      <h2 id="timelineTitle">2. 一次提交的四阶段时间轴</h2>
+      <span class="hint" id="ackHint"></span>
+    </div>
+    <ol class="timeline-track" id="timeline"></ol>
+    <div class="legend" aria-label="图例">
+      <span>💾 <strong>已 fsync 到磁盘</strong>（掉电可恢复）</span>
+      <span>▤ <strong>仅在 OS 缓存</strong>（整机掉电丢失）</span>
+      <span>○ <strong>尚未写入 OS</strong>（仍在内存）</span>
+      <span>… 尚未执行</span>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="resultTitle">
+    <div class="section-head">
+      <h2 id="resultTitle">3. 崩溃恢复判定</h2>
+      <span class="hint">依据重启后仍存在磁盘上的日志，而不是崩溃前屏幕上的“已写”</span>
+    </div>
+    <div class="result-grid">
+      <article class="result-card" id="recoveryCard">
+        <span class="result-label">该事务在主库重启后</span>
+        <strong class="result-value" id="recoveryValue"></strong>
+        <p class="result-detail" id="recoveryDetail"></p>
+      </article>
+      <article class="result-card" id="consistencyCard">
+        <span class="result-label">主库与从库</span>
+        <strong class="result-value" id="consistencyValue"></strong>
+        <p class="result-detail" id="consistencyDetail"></p>
+      </article>
+      <article class="result-card" id="riskCard">
+        <span class="result-label">持久性风险</span>
+        <strong class="result-value" id="riskValue"></strong>
+        <p class="result-detail" id="riskDetail"></p>
+      </article>
+    </div>
+    <div class="evidence" id="evidence" aria-label="恢复证据"></div>
+    <div class="rule-box">命中规则：<strong id="ruleText"></strong></div>
+    <p class="explanation" id="explanation"></p>
+  </section>
+
+  <section class="panel" aria-labelledby="compareTitle">
+    <div class="section-head">
+      <h2 id="compareTitle">4. 同一崩溃点：双 1 vs 性能配置</h2>
+      <span class="hint" id="compareCrash"></span>
+    </div>
+    <div class="compare-grid" id="compareGrid"></div>
+    <div class="compare-insight" id="compareInsight"></div>
+    <p class="footnote">说明：从库“可重放”表示完整 binlog 已在主库磁盘上，具备复制与恢复依据，并不表示从库在掉电同一瞬间已经应用。实际 redo=2 的 fsync 频率还受操作系统与实现细节影响，本演示采用教学中常见的“约 1 秒风险窗口”模型。</p>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  const redoSelect = document.getElementById("redo");
+  const syncSelect = document.getElementById("sync");
+  const timeline = document.getElementById("timeline");
+  const presetBanner = document.getElementById("presetBanner");
+
+  const stageNames = [
+    "InnoDB 写 redo PREPARE",
+    "Server 写完整 binlog",
+    "InnoDB 写 redo COMMIT",
+    "返回客户端成功"
+  ];
+
+  function currentState() {
+    const checked = document.querySelector('input[name="crash"]:checked');
+    return {
+      redo: Number(redoSelect.value),
+      sync: Number(syncSelect.value),
+      crash: Number(checked.value)
+    };
+  }
+
+  function calculate(crash, redo, sync) {
+    crash = Number(crash);
+    redo = Number(redo);
+    sync = Number(sync);
+
+    const prepareWritten = crash >= 1;
+    const binlogWritten = crash >= 2;
+    const commitWritten = crash >= 3;
+    const prepareDurable = prepareWritten && redo === 1;
+    const binlogDurable = binlogWritten && sync === 1;
+    const commitDurable = commitWritten && redo === 1;
+    const acknowledged = crash >= 4;
+
+    // MySQL 崩溃恢复的核心判定：COMMIT 直接提交；PREPARE 必须再由 binlog 裁决。
+    const retained = commitDurable || (prepareDurable && binlogDurable);
+    // 主库最终是否有该事务，与从库是否能拿到完整 binlog 是否相同。
+    const consistent = retained === binlogDurable;
+
+    let rule;
+    if (commitDurable) {
+      rule = "有 redo COMMIT → 提交";
+    } else if (prepareDurable && binlogDurable) {
+      rule = "PREPARE + 完整 binlog → 提交";
+    } else if (prepareDurable && !binlogDurable) {
+      rule = "PREPARE + 无 binlog → 回滚";
+    } else if (!prepareDurable && binlogDurable) {
+      rule = "无持久化 PREPARE + 有 binlog → 主库回滚，从库可重放";
+    } else {
+      rule = "无可恢复的提交组合 → 回滚";
+    }
+
+    let explanation;
+    if (commitDurable && binlogDurable) {
+      explanation = "redo COMMIT 与完整 binlog 都已 fsync；主库恢复时直接提交，从库也能重放该事务。";
+    } else if (commitDurable && !binlogDurable) {
+      explanation = "redo COMMIT 已落盘，所以主库按“有 COMMIT → 提交”保留事务；但 binlog 未落盘，从库没有复制依据，主从分叉。";
+    } else if (prepareDurable && binlogDurable) {
+      explanation = "redo PREPARE 和完整 binlog 都已落盘；重启后按“PREPARE + 完整 binlog → 提交”补提交，主从最终一致。";
+    } else if (prepareDurable && !binlogDurable) {
+      explanation = "redo PREPARE 已落盘，但完整 binlog 未落盘；重启后按“PREPARE + 无 binlog → 回滚”，该事务丢失。";
+    } else if (!prepareDurable && binlogDurable) {
+      explanation = "完整 binlog 已落盘，但 redo PREPARE/COMMIT 未落盘；主库恢复后没有该事务，从库却可能重放 binlog，因此分叉。";
+    } else if (crash === 1) {
+      explanation = "redo PREPARE 未持久化，binlog 也尚未写；主库没有可恢复记录而回滚，从库同样没有该事务。";
+    } else {
+      explanation = "redo 与 binlog 都没有形成可恢复的落盘组合；主库回滚，从库也没有该事务。";
+    }
+
+    return {
+      crash, redo, sync, acknowledged,
+      prepareWritten, binlogWritten, commitWritten,
+      prepareDurable, binlogDurable, commitDurable,
+      retained, consistent, rule, explanation
+    };
+  }
+
+  function stageState(stage, state) {
+    if (stage > state.crash) {
+      return { cls: "pending", icon: "…", text: "尚未执行", note: "崩溃发生前未到达此阶段" };
+    }
+    if (stage === 4) {
+      return { cls: "ack", icon: "✓", text: "已返回客户端成功", note: "客户端已认为事务提交成功" };
+    }
+    if (stage === 2) {
+      if (state.sync === 1) {
+        return { cls: "disk", icon: "💾", text: "已 fsync 到磁盘", note: "完整 binlog 可作为恢复与复制依据" };
+      }
+      return { cls: "os", icon: "▤", text: "仅在 OS 缓存", note: state.sync === 0 ? "sync_binlog=0：本次未主动 fsync" : "sync_binlog=N：当前批次尚未 fsync" };
+    }
+    if (state.redo === 1) {
+      return { cls: "disk", icon: "💾", text: "已 fsync 到磁盘", note: stage === 1 ? "PREPARE 可在重启后参与恢复判定" : "COMMIT 可在重启后直接作为提交依据" };
+    }
+    if (state.redo === 2) {
+      return { cls: "os", icon: "▤", text: "仅在 OS 缓存", note: "redo=2：等待每秒 fsync，整机掉电会丢" };
+    }
+    return { cls: "memory", icon: "○", text: "尚未写入 OS", note: "redo=0：仍在内存缓冲，等待每秒写盘并 fsync" };
+  }
+
+  function renderTimeline(state) {
+    timeline.innerHTML = "";
+    for (let stage = 1; stage <= 4; stage++) {
+      const info = stageState(stage, state);
+      const li = document.createElement("li");
+      li.className = "stage " + info.cls + (stage === state.crash ? " crash-here" : "");
+      li.innerHTML =
+        '<div class="stage-top"><span class="stage-num">' + stage + '</span>' +
+        '<span class="stage-title">' + stageNames[stage - 1] + '</span></div>' +
+        '<div class="stage-state"><span class="icon" aria-hidden="true">' + info.icon + '</span>' + info.text + '</div>' +
+        '<span class="stage-note">' + info.note + '</span>' +
+        (stage === state.crash ? '<span class="crash-tag">⚡ 此后整机掉电</span>' : '');
+      timeline.appendChild(li);
+    }
+    document.getElementById("ackHint").textContent = state.crash === 4
+      ? "客户端已收到成功：这是“已提交事务”"
+      : "客户端尚未收到成功：此事务不算已确认提交";
+  }
+
+  function setCard(id, kind) {
+    const el = document.getElementById(id);
+    el.classList.remove("safe", "danger", "warn");
+    el.classList.add(kind);
+  }
+
+  function chip(label, yes) {
+    return '<span class="chip ' + (yes ? "yes" : "no") + '">' + (yes ? "✓ " : "✕ ") + label + (yes ? "已落盘" : "未落盘") + '</span>';
+  }
+
+  function renderResult(r) {
+    setCard("recoveryCard", r.retained ? "safe" : "danger");
+    document.getElementById("recoveryValue").textContent = r.retained
+      ? "✓ 保留（提交）"
+      : (r.acknowledged ? "✕ 丢失（已应答）" : "✕ 丢失（回滚）");
+    document.getElementById("recoveryDetail").textContent = r.retained
+      ? "主库恢复后包含该事务。" + (r.acknowledged ? "客户端的成功应答得到兑现。" : "即使客户端未收到成功，恢复也会补提交。")
+      : "主库恢复后不包含该事务。" + (r.acknowledged ? "客户端已收到成功，属于已提交事务丢失。" : "客户端尚未收到成功，可重试；不属于已确认提交丢失。");
+
+    setCard("consistencyCard", r.consistent ? "safe" : "danger");
+    let consistencyValue, consistencyDetail;
+    if (r.consistent && r.retained) {
+      consistencyValue = "✓ 主从最终一致";
+      consistencyDetail = "主库提交，从库可重放完整 binlog，双方最终都有该事务。";
+    } else if (r.consistent) {
+      consistencyValue = "✓ 主从一致";
+      consistencyDetail = "主库回滚，从库也没有该事务；双方都没有它。";
+    } else if (r.retained) {
+      consistencyValue = "⚠ 主从分叉";
+      consistencyDetail = "主库有、从库无：redo COMMIT 已落盘，但 binlog 未落盘。";
+    } else {
+      consistencyValue = "⚠ 主从分叉";
+      consistencyDetail = "主库无、从库可能有：binlog 已落盘，但主库 redo 未持久化。";
+    }
+    document.getElementById("consistencyValue").textContent = consistencyValue;
+    document.getElementById("consistencyDetail").textContent = consistencyDetail;
+
+    const delayed = r.redo !== 1 || r.sync !== 1;
+    setCard("riskCard", delayed ? "warn" : "safe");
+    let riskValue, riskDetail;
+    if (!delayed) {
+      riskValue = "✓ 双 1，无刷盘窗口";
+      riskDetail = "redo 与 binlog 都随提交 fsync；阶段 4 已应答的事务不会因本次掉电丢失。";
+    } else if (r.acknowledged && !r.retained) {
+      riskValue = "⚠ 可能丢约 1 秒";
+      riskDetail = "最严重情况：客户端已收到成功，事务却因周期刷盘窗口而丢失。";
+    } else if (!r.consistent) {
+      riskValue = "⚠ 持久性不对称";
+      riskDetail = "redo 与 binlog 只有一个落盘时，主库与从库可能一边有、一边没有。";
+    } else if (r.redo !== 1) {
+      riskValue = "⚠ 可能丢约 1 秒";
+      riskDetail = "redo=2/0 依赖周期刷盘；整机掉电时，最近的日志可能尚未持久化。";
+    } else {
+      riskValue = "⚠ binlog 延迟刷盘";
+      riskDetail = "sync_binlog≠1 时，binlog 可能只在 OS 缓存；本例中它不能作为恢复依据。";
+    }
+    document.getElementById("riskValue").textContent = riskValue;
+    document.getElementById("riskDetail").textContent = riskDetail;
+
+    document.getElementById("evidence").innerHTML =
+      chip("redo PREPARE ", r.prepareDurable) +
+      chip("完整 binlog ", r.binlogDurable) +
+      chip("redo COMMIT ", r.commitDurable);
+    document.getElementById("ruleText").textContent = r.rule;
+    document.getElementById("explanation").textContent = r.explanation;
+  }
+
+  function compareCard(title, subtitle, r) {
+    const master = r.retained ? "提交，保留事务" : "回滚，无该事务";
+    const slave = r.binlogDurable ? "完整 binlog 可重放" : "无持久化 binlog";
+    const consistency = r.consistent ? "一致" : (r.retained ? "分叉：主有从无" : "分叉：主无从可能有");
+    return '<article class="compare-card ' + (r.retained ? "safe" : "danger") + '">' +
+      '<div class="compare-head"><div><div class="config-name">' + title + '</div>' +
+      '<div class="config-values">' + subtitle + '</div></div>' +
+      '<span class="compare-badge">' + (r.retained ? "✓ 保留" : "✕ 丢失") + '</span></div>' +
+      '<div class="compare-rows">' +
+      '<div class="compare-row"><span>主库重启后</span><strong>' + master + '</strong></div>' +
+      '<div class="compare-row"><span>从库复制依据</span><strong>' + slave + '</strong></div>' +
+      '<div class="compare-row"><span>主从结果</span><strong>' + consistency + '</strong></div>' +
+      '</div><div class="compare-rule">' + r.rule + '</div></article>';
+  }
+
+  function renderComparison(crash) {
+    const doubleOne = calculate(crash, 1, 1);
+    const performance = calculate(crash, 2, 0);
+    document.getElementById("compareCrash").textContent = "当前：阶段 " + crash + " 后掉电";
+    document.getElementById("compareGrid").innerHTML =
+      compareCard("双 1", "redo=1 · sync_binlog=1", doubleOne) +
+      compareCard("性能配置", "redo=2 · sync_binlog=0", performance);
+
+    let insight;
+    if (crash === 1) {
+      insight = "阶段 1 后 binlog 尚未写，两种配置都会回滚；但客户端也尚未收到成功，因此不违反“双 1 不丢已提交事务”。";
+    } else if (doubleOne.retained && !performance.retained) {
+      insight = "同一崩溃点，双 1 保留而性能配置丢失：性能配置的 redo 与 binlog 都还在易失层。若阶段 4 已应答，性能配置可能损失最近约 1 秒的已提交事务。";
+    } else {
+      insight = "比较恢复证据，而不是只比较执行进度：真正决定结果的是哪些 redo / binlog 已经 fsync 到磁盘。";
+    }
+    document.getElementById("compareInsight").textContent = insight;
+  }
+
+  function render() {
+    const state = currentState();
+    const redoDescriptions = {
+      0: "每秒才把 redo 写入 OS 并 fsync；本次提交时日志仍可在内存。",
+      1: "阶段 1 的 PREPARE 与阶段 3 的 COMMIT 都在提交过程中 fsync 到磁盘。",
+      2: "提交时写 redo 到 OS 缓存，约每秒 fsync；mysqld 崩溃与整机掉电的影响不同。"
+    };
+    document.getElementById("redoValue").textContent = "当前值：" + state.redo;
+    document.getElementById("redoDesc").textContent = redoDescriptions[state.redo];
+    document.getElementById("syncValue").textContent = state.sync === 0 || state.sync === 1
+      ? "当前值：" + state.sync
+      : "当前值：N = " + state.sync;
+    document.getElementById("syncDesc").textContent = state.sync === 1
+      ? "阶段 2 每次提交都 fsync binlog；完整 binlog 可作为恢复与复制依据。"
+      : (state.sync === 0
+        ? "由 OS 决定何时刷盘，本演示按掉电前尚未 fsync 计算。"
+        : "每 " + state.sync + " 次提交攒批 fsync；本演示按当前批次尚未触发刷盘计算。");
+    document.getElementById("crashValue").textContent = "当前：阶段 " + state.crash + " 后";
+
+    if (state.redo !== 1 || state.sync !== 1) {
+      presetBanner.hidden = true;
+    }
+    renderTimeline(state);
+    renderResult(calculate(state.crash, state.redo, state.sync));
+    renderComparison(state.crash);
+  }
+
+  redoSelect.addEventListener("change", render);
+  syncSelect.addEventListener("change", render);
+  document.querySelectorAll('input[name="crash"]').forEach(function (radio) {
+    radio.addEventListener("change", render);
+  });
+
+  document.getElementById("preset").addEventListener("click", function () {
+    redoSelect.value = "1";
+    syncSelect.value = "1";
+    presetBanner.hidden = false;
+    render();
+    presetBanner.hidden = false;
+  });
+
+  // 暴露纯判定函数，便于无界面验证所有参数与崩溃点组合。
+  window.__demo = {
+    calculate: calculate,
+    getState: currentState,
+    render: render
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>
