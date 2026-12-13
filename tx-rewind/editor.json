@@ -1,0 +1,25 @@
+{
+  "duration": 120,
+  "size": "1920x1080",
+  "audio": "audio/final.wav",
+  "tracks": [
+    {
+      "id": "voice",
+      "kind": "voice",
+      "file": "audio/voice.wav",
+      "gain": 1
+    },
+    {
+      "id": "music",
+      "kind": "bgm",
+      "file": "audio/music.wav",
+      "gain": 1
+    },
+    {
+      "id": "sfx",
+      "kind": "sfx",
+      "file": "audio/sfx.wav",
+      "gain": 1
+    }
+  ]
+}

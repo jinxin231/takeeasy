@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "sourceSignature": "f57971ccee18c354489e4cf3fd4b742d615ff08b2c6a2dae07f81018ca350644",
+  "tracks": [
+    {
+      "id": "voice",
+      "kind": "voice",
+      "name": "口播",
+      "file": "audio/excerpt-voice.wav",
+      "sourceDuration": 13.8,
+      "gain": 1,
+      "mute": false,
+      "clips": [
+        {
+          "id": "voice-1",
+          "start": 0,
+          "in": 0,
+          "duration": 13.8,
+          "gain": 1,
+          "fadeIn": 0,
+          "fadeOut": 0
+        }
+      ]
+    },
+    {
+      "id": "score",
+      "kind": "bgm",
+      "name": "背景音乐",
+      "file": "audio/excerpt-score.wav",
+      "sourceDuration": 13.8,
+      "gain": 1,
+      "mute": false,
+      "clips": [
+        {
+          "id": "score-1",
+          "start": 0,
+          "in": 0,
+          "duration": 13.8,
+          "gain": 1,
+          "fadeIn": 0,
+          "fadeOut": 0
+        }
+      ]
+    },
+    {
+      "id": "sfx",
+      "kind": "sfx",
+      "name": "音效",
+      "file": "audio/excerpt-sfx.wav",
+      "sourceDuration": 13.8,
+      "gain": 1,
+      "mute": false,
+      "clips": [
+        {
+          "id": "sfx-1",
+          "start": 0,
+          "in": 0,
+          "duration": 13.8,
+          "gain": 1,
+          "fadeIn": 0,
+          "fadeOut": 0
+        }
+      ]
+    }
+  ]
+}
