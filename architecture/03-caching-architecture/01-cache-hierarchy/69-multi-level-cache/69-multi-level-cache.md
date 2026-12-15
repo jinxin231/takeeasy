@@ -94,6 +94,46 @@ DB 更新成功 → ① 先更新/删除 L4 Redis → ② 再广播失效 L3 应
   2. **用“精准事件失效”打破两难**：保持合理的 TTL（如 30s~60s）保住高命中率，同时通过 **Binlog（Canal）→ MQ 广播精准单 Key 失效**，把正常情况下的不一致窗口压缩到百毫秒级——**既要高命中率，又要准实时一致**。
   3. **按数据属性分层隔离**：把高频变动的字段（如实时库存、实时价格）与低频变动的静态大对象（如商品标题、详情图文、类目属性）**拆开存储**；静态大对象放心放 L1/L2/L3 长缓存，高频变动小字段直接走 L4 Redis 甚至 DB，不让一颗老鼠屎（1 个易变字段）毁掉整个对象的缓存命中率。
 
+### 6. MQ 广播失效的生产级实现（RocketMQ / Kafka / OpenResty）
+
+普通 MQ 集群消费（Clustering）下，一条消息只会被集群中的 **1 台** 机器消费，其余实例的本地缓存依然是脏的；因此必须采用**广播消费**确保每台实例都收到失效事件。
+
+#### （1）整体触发链路
+
+```text
+方式 A（业务主动发）：写 DB（事务提交后）→ 删/更 Redis → 发 MQ 广播事件 → 所有实例清本地缓存
+方式 B（Binlog 解耦）：写 DB → Canal 监听 Binlog → 删/更 Redis → 发 MQ 广播事件 → 所有实例清本地缓存
+```
+
+> 优先推荐 **Canal + MQ**：与业务写代码彻底解耦，且 Binlog 天然保证只推送**已提交（Committed）**的数据变更。
+
+#### （2）主流中间件落地方式
+
+- **RocketMQ（原生支持广播）**：消费者设置 `messageModel = MessageModel.BROADCASTING`。消费位点（Offset）保存在各实例本地磁盘，新扩容 Pod 默认从最新位点（`CONSUME_FROM_LAST_OFFSET`）起消费，不重放历史消息。
+  ```java
+  @RocketMQMessageListener(
+      topic = "cache-invalidation-topic",
+      consumerGroup = "item-local-cache-evict-group",
+      messageModel = MessageModel.BROADCASTING
+  )
+  public class LocalCacheEvictListener implements RocketMQListener<CacheEvictEvent> {
+      @Override
+      public void onMessage(CacheEvictEvent event) {
+          itemLocalCache.invalidateAll(event.getKeys());
+      }
+  }
+  ```
+- **Kafka（每实例独立 `group.id` 模拟广播）**：为每个 Pod 配置唯一 `group.id`（如 `cache-evict-group-${HOSTNAME}`）并设 `auto.offset.reset=latest`，Kafka 会向每个独立 Group 投递全量消息；Broker 侧配好 `offsets.retention.minutes` 自动清理下线 Pod 的元数据。
+- **网关层（OpenResty / Nginx）**：通过轻量级 Sidecar / 中转消费者订阅 MQ 广播，调用本机 OpenResty 内部接口执行 `ngx.shared.my_cache:delete(key)`。
+
+#### （3）生产 5 大防坑细节
+
+1. **自底向上顺序**：务必先删/更完 L4 Redis，再发广播清 L3 本地和 L2 网关，防止旧值被瞬间回填。
+2. **事务提交后再发送**：业务代码主动发消息必须放在 `TransactionSynchronizationManager.afterCommit()` 中。
+3. **只传 Key + 时间戳/版本号，不传大 Value**：避免写高峰打爆 MQ 带宽，同时可防乱序覆盖。
+4. **微批合并防广播风暴**：面对运营批量改数，发送端按时间窗/条数打包（如每 100ms 或每 100 个 Key 发一条 Batch 消息），消费端调用 `invalidateAll(keys)`。
+5. **不做无限重试 + 过旧消息直接丢弃**：广播模式失败记录告警即可，由短 TTL 兜底；若发生积压且 `now - event.ts > localCacheTTL`，直接丢弃过期失效事件以快速追平。
+
 ---
 
 ## 三、深度提问与自检清单
