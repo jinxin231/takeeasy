@@ -11,7 +11,7 @@ Architecture study notes.
      - [68｜本地缓存：从可选到必选](03-caching-architecture/01-cache-hierarchy/68-local-cache/68-local-cache.md)
      - [69｜多级缓存：从两级到多级](03-caching-architecture/01-cache-hierarchy/69-multi-level-cache/69-multi-level-cache.md)
      - [70｜缓存预热：从冷启动到预加载](03-caching-architecture/01-cache-hierarchy/70-cache-warming/70-cache-warming.md)
-     - [71｜缓存更新：从删除到更新](03-caching-architecture/01-cache-hierarchy/71-cache-update/)
+     - [71｜缓存更新：从删除到更新](03-caching-architecture/01-cache-hierarchy/71-cache-update/71-cache-update.md)
      - [72｜缓存穿透：从布隆到多策略](03-caching-architecture/01-cache-hierarchy/72-cache-penetration/)
    - [02-distributed-cache](03-caching-architecture/02-distributed-cache/) — Distributed Cache (5)
    - [03-hotkey-handling](03-caching-architecture/03-hotkey-handling/) — Hotkey Handling (5)
