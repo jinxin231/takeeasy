@@ -14,7 +14,7 @@ Architecture study notes.
      - [71｜缓存更新：从删除到更新](03-caching-architecture/01-cache-hierarchy/71-cache-update/71-cache-update.md)
      - [72｜缓存穿透：从布隆到多策略](03-caching-architecture/01-cache-hierarchy/72-cache-penetration/72-cache-penetration.md)
    - [02-distributed-cache](03-caching-architecture/02-distributed-cache/) — Distributed Cache (5)
-     - [73｜Redis集群：从Cluster到定制](03-caching-architecture/02-distributed-cache/73-redis-cluster/)
+     - [73｜Redis集群：从Cluster到定制](03-caching-architecture/02-distributed-cache/73-redis-cluster/73-redis-cluster.md)
      - [74｜缓存分片：从哈希到一致性哈希](03-caching-architecture/02-distributed-cache/74-cache-sharding/)
      - [75｜多副本读：从单点到多副本](03-caching-architecture/02-distributed-cache/75-multi-replica-read/)
      - [76｜Pipeline批量：从单条到批量](03-caching-architecture/02-distributed-cache/76-pipeline-batching/)
