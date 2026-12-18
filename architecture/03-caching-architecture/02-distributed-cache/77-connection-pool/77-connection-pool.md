@@ -93,3 +93,38 @@
 ### 3. 落回 Java 实战细节与服务端协同（瞬间证明真干过）
 > **话术示范**：  
 > “在 Java 落地时我们特别避开了三个坑：第一，用 **Lettuce** 时知道它默认单连接复用，调 `lettuce.pool` 没用，真正隔离要拆独立的 `LettuceConnectionFactory`；第二，用 Jedis 时**严禁开 `testOnBorrow=true`**，而是靠 `testWhileIdle` 后台探活 + 异常剔除重试防僵尸连接；第三，客户端拆池治不了服务端单线程阻塞（比如 `KEYS *`），必须配合 **Proxy 禁用高危命令 + 服务端独立集群/从库隔离**，两端一起兜底才算闭环。”
+
+---
+
+## 五、实战细节与延伸 FAQ
+
+### 1. 多个独立应用都用 `StringRedisTemplate` 连同一个 Redis，算天然隔离吗？
+- **客户端连接池天然隔离**：每个独立应用的 JVM 进程各自维护自己的连接池，内存隔离。
+- **Redis 服务端完全未隔离**：只要连同一个 Redis 集群/实例，依然共享**主线程**（慢命令/BigKey 一起卡死）、**`maxclients` 总连接上限**、**网卡与内存淘汰池**。
+- **既然服务端没隔离，客户端按业务分池的意义在哪？** ① 防 32 分片大集群中单个分片抖动把共享池耗尽，连累访问其他健康分片的业务；② 防单个业务大 Value 慢传输或连接泄漏拖垮同进程其他业务；③ 支持不同优先级配差异化超时（P0 50ms vs P2 500ms）。
+
+### 2. Spring Boot 如何落地业务隔离与读写隔离？
+- **多业务隔离**：手动声明多套独立的 `RedisConnectionFactory` + `StringRedisTemplate` Bean（如 `tradeRedisTemplate` 50ms、`searchRedisTemplate` 150ms），业务层用 `@Qualifier` 注入。
+- **读写隔离（不一定配两个 Host）**：连同一套 Cluster/Sentinel 拓扑时，只需建两个 `LettuceConnectionFactory` 分别配 `ReadFrom.MASTER` 和 `ReadFrom.REPLICA_PREFERRED`；若云厂商提供独立写域名与只读域名，直接配两个 Host 即可。
+- **为什么说改造代码量不大？** 封装 1 个工厂方法 + 声明 3~4 个 Bean（<150 行），业务代码只加 `@Qualifier`，超时/探活/限流全靠 YAML 配置。
+
+### 3. Redis 是单线程，为什么需要连接池？如何省去握手？
+- **为什么单线程要多连接**：Redis 单线程执行一条命令仅 `0.01ms`，但网络往返 RTT 要 `0.2ms`。靠 Linux **`epoll` IO 多路复用**，单线程同时照看多条 TCP 连接——连接 1 在网络路上跑 RTT 时，单线程立刻处理连接 2~20 已到达的数据包，把单核喂饱。
+- **怎么省去握手**：连接池启动（配 `minIdle`）或首次请求时，由 **Java 应用主动向 Redis 服务端**发起 TCP 三次握手 + `AUTH` 鉴权，并保持 `ESTABLISHED` 长连接不关闭；业务调 `conn.close()` 被连接池代理重写为**放回空闲队列**，避免每次短连接 1.5 RTT 握手 + 1 RTT 鉴权 + 四次挥手 `TIME_WAIT` 打光端口。
+
+### 4. 握手完成后，Redis 服务端为每条连接保存了什么？（以及连接池过大的代价）
+- **Linux 内核层**：1 个文件描述符（FD）+ TCP 状态机 + 收发缓冲区（`Recv-Q`/`Send-Q`）+ 注册进 `epoll` 红黑树。
+- **Redis 进程层（`struct client`，挂在 `server.clients`，可用 `CLIENT LIST` 查看）**：
+  - 身份与上下文：`id`、`fd`、`addr`、**`authenticated`**（已鉴权标记，无需重复 `AUTH`）、`db`、`lastinteraction`；
+  - 输入缓冲 `querybuf` + 输出缓冲（固定 16KB `buf` + 超长动态 `reply` 链表）。
+- **服务端代价**：1 条空闲连接约吃 **50KB~100KB** 内存（1 万条即 500MB~1GB），并加重 `epoll` 与 `serverCron` 巡检 CPU 开销，还受 `maxclients`（默认 10,000）硬限制。
+
+### 5. 云上 8 个 Pod × `max-active: 200`，Redis 服务端真的有 1,600 条连接吗？
+- **Jedis（单机/代理版）**：高峰期最多 `8 × 200 = 1,600` 条（低峰期按需回缩至 `minIdle`）。
+- **Spring Boot 默认 Lettuce（`shareNativeConnection = true`）**：每个 Pod 内部普通命令共用 **1 条共享连接**，8 个 Pod 在服务端通常仅约 **`8` 条**！YAML 里的 `max-active: 200` 仅在执行 **`BLPOP` 阻塞命令、Redis 事务、关闭 `autoFlush` 手动 Pipeline 或显式关闭共享连接** 时才会触发借用（可通过云监控 `connected_clients` 或 `CLIENT LIST` 验证）。
+
+### 6. 业界通用的连接池健康检查 4 件套（Redis / MySQL HikariCP / HTTP / RPC）
+1. **客户端空闲超时 < 服务端/SLB 超时**（最核心：如 SLB 60s 断连则客户端设 45s，抢在中间设备静默掐断前主动优雅关闭）；
+2. **后台定时探活**（`testWhileIdle` / 心跳帧每 30s 踢除坏连接，绝不在热路径每次 `testOnBorrow` 发 `PING`）；
+3. **仅校验久未使用的连接**（HikariCP 策略：500ms 内用过直接信任，超 500ms 才轻校验）；
+4. **TCP Keepalive + 异常被动销毁与幂等重试**。
