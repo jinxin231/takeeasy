@@ -35,7 +35,7 @@ Architecture study notes.
 5. [05-message-queue](05-message-queue/) — Message Queue (6)
 6. [06-service-architecture](06-service-architecture/) — Service Architecture (8)
    - [01-microservice-design](06-service-architecture/01-microservice-design/) — Microservice Design (5)
-     - [183｜服务粒度：从粗粒度到精细化](06-service-architecture/01-microservice-design/183-service-granularity/)
+     - [183｜服务粒度：从粗粒度到精细化](06-service-architecture/01-microservice-design/183-service-granularity/183-service-granularity.md)
      - [184｜服务调用链：从长链到短链](06-service-architecture/01-microservice-design/184-service-call-chain/)
      - [185｜服务依赖：从随意到严格分层](06-service-architecture/01-microservice-design/185-service-dependencies/)
      - [186｜接口设计：从通用到专用](06-service-architecture/01-microservice-design/186-api-design/)
