@@ -58,10 +58,36 @@ CompletableFuture<List<Tag>> tagFuture = CompletableFuture.supplyAsync(
 
 ### 3. 用 SkyWalking / OTel 瀑布图一眼揪出调用链的 3 大病灶
 
-打开单条 Trace 的 Span 瀑布图（Waterfall），架构师只看 3 种图形特征：
-1. **斜楼梯形（串行病）**：同一父 Span 下 5 个无依赖子 Span 首尾相接 → 立刻改 `CompletableFuture` 并行；
-2. **空心夹层形（纯转发病）**：A 调 B 花 50ms，B 自身逻辑仅 1ms、调 C 花 49ms → B 是纯传话层，评估下掉或合并；
-3. **密集锯齿形（N+1 RPC 病）**：同一父 Span 内循环调用了 20 次同一个 `getUser(id)` → 立刻改造成批量接口 `batchGetUsers(ids)`！
+打开单条慢请求的 Span 瀑布图（Waterfall），架构师专抓以下 3 种经典图形：
+
+1. **斜楼梯形（无依赖串行病）** → 改 `CompletableFuture` 并行（总耗时从“加法”变“取最大值”，变成齐头竖墙）：
+   ```text
+   治理前（斜楼梯：160ms）                         治理后（并行竖墙：38ms）
+   GET /item/detail [========================]    GET /item/detail [======]
+     ├─ itemBase    [=====]                         ├─ itemBase    [====]
+     ├─ itemPrice        [=====]                    ├─ itemPrice   [=====]
+     ├─ itemStock             [=====]               ├─ itemStock   [====]
+     ├─ itemTags                   [=====]          ├─ itemTags    [=====]
+     └─ userFav                         [====]      └─ userFav     [====]
+   ```
+2. **空心夹层形（纯转发薄层病）** → 砍掉中间传话层（某服务自身逻辑仅 1ms，98% 在等下游）：
+   ```text
+   治理前（空心夹层：60ms，多养两批传话机）            治理后（直连核心：39ms）
+   Gateway          [=========================]   Gateway        [==============]
+     └─ BFF-Proxy     [====================] 1ms    └─ ItemDB       [===========]
+          └─ Agg-Mid    [================]   1ms
+               └─ ItemDB  [============]     35ms
+   ```
+3. **密集锯齿形（N+1 循环 RPC / SQL 病）** → 把 `for` 循环单查改批量接口 `batchGet` / Pipeline：
+   ```text
+   治理前（锯齿状：85ms，循环调 15 次 RPC）            治理后（批量接口：18ms）
+   GET /order/list  [=========================]   GET /order/list [======]
+     ├─ queryOrders [===]                           ├─ queryOrders [==]
+     ├─ getSku(101)    [=]                          └─ batchGetSkus   [===]
+     ├─ getSku(102)      [=]
+     ├─ getSku(103)        [=]
+     └─ ... (重复 12 次)     [=][=][=][=][=]
+   ```
 
 ---
 
