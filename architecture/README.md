@@ -43,7 +43,7 @@ Architecture study notes.
    - [01-microservice-design](06-service-architecture/01-microservice-design/) — Microservice Design (5)
      - [183｜服务粒度：从粗粒度到精细化](06-service-architecture/01-microservice-design/183-service-granularity/183-service-granularity.md)
      - [184｜服务调用链：从长链到短链](06-service-architecture/01-microservice-design/184-service-call-chain/184-service-call-chain.md)
-     - [185｜服务依赖：从随意到严格分层](06-service-architecture/01-microservice-design/185-service-dependencies/)
+     - [185｜服务依赖：从随意到严格分层](06-service-architecture/01-microservice-design/185-service-dependencies/185-service-dependencies.md)
      - [186｜接口设计：从通用到专用](06-service-architecture/01-microservice-design/186-api-design/)
      - [187｜版本管理：从单版本到多版本并存](06-service-architecture/01-microservice-design/187-version-management/)
    - [02-rpc-framework](06-service-architecture/02-rpc-framework/) — RPC Framework (5)

@@ -97,3 +97,31 @@ CompletableFuture<List<Tag>> tagFuture = CompletableFuture.supplyAsync(
 ### 3. 补上“Deadline 超时传递 + 防重试风暴”两个架构级细节
 > **话术示范**：  
 > “最后为了防止长链路在极端故障下雪崩，我们在 RPC 框架层强制落地了两件事：**禁止逐层叠加重试**（仅叶节点配重试预算）和**全链路 Deadline 超时传递**，上游预算耗尽直接取消下游调用，把长链路的风险锁死在可控边界内。”
+
+---
+
+## 五、实战细节与延伸 FAQ（Dubbo + 阿里云 + OpenTelemetry / SkyWalking）
+
+### 1. 让调用链可见的底层三步
+1. **Java Agent 无侵入埋点**：启动加 `-javaagent`，类加载时通过字节码增强拦截 Spring MVC、Dubbo Filter、JDBC、Redis、MQ 客户端，业务零改动；
+2. **`TraceId` / `SpanId` 透传**：入口生成 `TraceId`，在 **Dubbo 中经 `RpcContext` Attachment 隐式传参** 透传至下游，同时注入 Logback/Log4j2 的 `MDC`（`%X{traceId}`）关联业务日志；
+3. **拓扑图 + 瀑布图可视化**：后端收集引擎拼装 Span，输出全局服务依赖拓扑图与单请求瀑布图。
+
+### 2. Apache SkyWalking 核心架构拆解
+```text
+[Dubbo Pod (-javaagent ByteBuddy)] ─gRPC─▶ [OAP Server (OAL 流式聚合拓扑/P99/SLA)] ─▶ [ES / BanyanDB] ─▶ [Web UI]
+```
+- **Agent**：ByteBuddy 字节码无侵入拦截，顺带采集 JVM GC、线程池与 CPU 指标；
+- **OAP Server**：内置 OAL 流式引擎实时算出服务 CPM、P50/P95/P99、SLA 及上下游依赖拓扑；
+- **存储与协议兼容**：大规模推荐自研 **BanyanDB**（比 ES 省 50%+ 资源）；且新版 SkyWalking OAP **原生兼容接收 OpenTelemetry OTLP 数据**，无需替换现有 OTel Agent。
+
+### 3. 已接入 OpenTelemetry + 阿里云：拓扑图与瀑布图 3 条落地路线
+业务代码无需改动，只需通过 **OTel Collector** 将 OTLP 数据导给对应后端：
+1. **阿里云托管（最省心）**：将 `OTEL_EXPORTER_OTLP_ENDPOINT` 直接指向 **阿里云 SLS 链路追踪** 或 **ARMS**，开箱即得服务依赖拓扑图、单请求瀑布图及 SLS 日志一键联动；
+2. **纯开源云原生低成本**：`OTel Collector`（开启 `spanmetrics` + `servicegraph` connector）→ Traces 存 **Grafana Tempo（底层存阿里云 OSS，免维护 ES）**看瀑布图，服务关系指标写 **Prometheus + Grafana Node Graph** 画拓扑图；
+3. **借用 SkyWalking APM 视图**：`OTel Collector` 转发 OTLP 给自建 **SkyWalking OAP**。
+
+### 4. 生产落地 3 大必避坑
+1. **严禁 100% 全量采样**：在 OTel Collector 层配置 **尾采样（Tail Sampling）**——正常请求仅采 **1%~5%**，报错（Error）与慢请求（如 RT > 500ms）**100% 全量保留**，兼顾账单成本与故障不漏抓；
+2. **异步线程池断链**：确保 OTel Agent 开启跨线程增强（或用 `TransmittableThreadLocal` 包装线程池），防止 `CompletableFuture`/`@Async` 导致 Trace 断成两截；
+3. **日志与前端联动**：Logback 打印 `%X{traceId}`，网关响应头返回 `X-Trace-Id`，排障 10 秒直达全链路日志。
