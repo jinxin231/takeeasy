@@ -43,10 +43,56 @@
 
 对于后端领域服务（如 `ItemDomainService`），如果每个上游微服务来要不同字段组合都新写一个方法，会导致接口爆炸。Java / Dubbo / gRPC 生产中非常优雅的折中做法是 **按需开关（`Set<ItemFieldOption>` 或 Protobuf `FieldMask`）**：
 ```java
-// 上游显式声明“我只要基础信息 + 价格”
-ItemQueryReq req = ItemQueryReq.of(skuId, EnumSet.of(BASE, PRICE));
+// 1. 契约入参：上游显式勾选需要的维度（gRPC/Protobuf 中对应标准组件 google.protobuf.FieldMask）
+ItemDTO appItem = itemDomainService.queryItem(
+        ItemQueryReq.of(10086L, ItemQueryOption.BASE, ItemQueryOption.PRICE, ItemQueryOption.STOCK));
 ```
-- 服务端严格只查被勾选的下游（**彻底消灭无谓的下游放大**），只填充被勾选的字段（**消灭带宽浪费**），既保持领域接口数量克制，又拿到接近专用接口的资源效率。
+
+```java
+// 2. Dubbo 领域服务端实现：仅对勾选维度并行查询，未勾选的下游零调用
+@DubboService(version = "1.0.0")
+public class ItemDomainServiceImpl implements ItemDomainService {
+
+    @Resource(name = "itemQueryExecutor")
+    private ExecutorService queryExecutor;
+
+    @Override
+    public ItemDTO queryItem(ItemQueryReq req) {
+        Set<ItemQueryOption> options = validateAndResolveOptions(req);
+        Long skuId = req.getSkuId();
+
+        CompletableFuture<ItemBase> baseF = queryIfSelected(options, BASE, () -> itemBaseRepo.get(skuId));
+        CompletableFuture<PriceInfo> priceF = queryIfSelected(options, PRICE, () -> priceClient.getPrice(skuId));
+        CompletableFuture<Integer> stockF = queryIfSelected(options, STOCK, () -> stockClient.getStock(skuId));
+        CompletableFuture<RatingInfo> ratingF = queryIfSelected(options, RATING, () -> ratingClient.getRating(skuId));
+
+        return assembleItemDto(skuId, baseF, priceF, stockF, ratingF);
+    }
+
+    private Set<ItemQueryOption> validateAndResolveOptions(ItemQueryReq req) {
+        if (req == null || req.getSkuId() == null) {
+            throw new IllegalArgumentException("skuId must not be null");
+        }
+        // 白名单兜底：空 options 仅返回最轻量的 BASE，严禁默认查全量
+        return (req.getOptions() == null || req.getOptions().isEmpty())
+                ? EnumSet.of(ItemQueryOption.BASE) : req.getOptions();
+    }
+
+    private <T> CompletableFuture<T> queryIfSelected(
+            Set<ItemQueryOption> options, ItemQueryOption target, Supplier<T> loader) {
+        if (!options.contains(target)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.supplyAsync(loader, queryExecutor)
+                .completeOnTimeout(null, 80, TimeUnit.MILLISECONDS)
+                .exceptionally(ex -> null);
+    }
+}
+```
+- **3 个生产落地避坑细节**：
+  1. **空 `options` 严禁默认查全量**：防调用方偷懒不传导致接口退回全量通用大接口；
+  2. **绝不把 `options` 组合拼进缓存 Key**：防组合爆炸（5 维度即 32 种组合），缓存必须**按单一维度独立存储**（`item:base:10086`、`item:price:10086`），服务端按勾选维度分别取值（同节点可合并 `MGET`/`HMGET`）再拼装；
+  3. **跨服务兼容性**：为防日后新增枚举值导致老消费端反序列化报错，高并发核心接口可用 **`Set<String>`** 或位图 **`int optionMask`** 替代裸 `Enum`。
 
 ### 2. 警惕 BFF 的“变胖反模式”
 
