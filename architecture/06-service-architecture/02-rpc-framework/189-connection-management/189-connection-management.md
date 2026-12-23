@@ -133,3 +133,34 @@
 ### 3. 最后落地：强调压测定参与可观测性兜底
 > **话术示范**：  
 > “连接池参数绝对不能抄别人家的配置，必须结合本系统的 RTT、单机吞吐和压测曲线来定，同时一定要把 **Active/Idle 水位、Pending 等待队列、获取超时次数** 接入监控告警，提前把看不见的连接层风险变成可视化指标。”
+
+---
+
+## 五、实战细节与延伸 FAQ
+
+### 1. 如何把一次请求耗时拆开，发现时间全耗在建连上？（业界可观测中间件）
+- **eBPF 无侵入网络观测（云原生首选）**：如 **DeepFlow**、**Pixie**、**阿里云 ACK 网络可观测**，挂在 Linux 内核自动将每条请求的 `DNS`、`TCP 建连（SYN→ACK）`、`TLS 握手`、`业务处理` 与重传率画成大盘，无需改业务代码；
+- **网关 / Mesh 指标**：Envoy / Higress / Nginx 原生暴露 `upstream_cx_connect_ms`（建连耗时）与 `upstream_rq_time` 给 Prometheus；
+- **APM 探针（阿里云 ARMS / OTel / SkyWalking）**：Java Agent 拦截 OkHttp / HttpClient 生命周期回调，在 Trace 瀑布图中拆分建连与执行耗时（单机临时排查可用 `curl -w`）。
+
+### 2. 僵尸连接与高频 TCP 状态速查
+- **`ESTABLISHED`**：“已建立连接”（三次握手成功、正常通信态）。中间防火墙/SLB 静默删映射未发 `FIN` 时，客户端仍显示 `ESTABLISHED` 却已不通，即**僵尸/半开连接**；
+- **`TIME_WAIT`**：我方主动关闭后等 60s（飙高 = 短连接过多打爆端口）；
+- **`CLOSE_WAIT`**：对端已关但我方代码迟迟未 `close()`（飙高 = **连接泄漏实锤信号**）；
+- **长连接保活 4 件套**：应用层空闲触发心跳（30~60s）+ 客户端空闲超时 < 防火墙/SLB 超时（主动先优雅关）+ 异常立刻销毁并幂等重试 + 服务端停机前 `GOAWAY`/注销通知。
+
+### 3. 固定连接池 50 条占满老节点 vs Dubbo 如何做到扩容立即可用？
+- **固定连接池（`max=50` 连 L4 代理 VIP）**：50 条确实全占满在老节点、无法建第 51 条；必须配 **`maxLifetime`**（如 5 分钟）让老连接定期退休关闭，腾出名额新建连才能分到新节点。
+- **Dubbo + Nacos 直连**：**不是**全局上限 50 条的共享池，而是按目标实例维护 **`Map<ProviderIP, ExchangeClient>`**（每台下游独立 1 条多路复用长连接）。新节点 B4 注册进 Nacos 后，Dubbo 直接往 Map 新增 B4 的专属连接并纳入负载均衡（配 Warmup 慢启动），不受旧节点连接限制。
+
+### 4. 连接泄漏代码示例（HttpClient）与 Dubbo 的防泄漏机制
+- **HttpClient 典型泄漏**：异常分支直接 `throw` 跳过 `response.close()`，或未消费完响应体 `EntityUtils.consumeQuietly(entity)` 导致连接无法回池；生产必须用 **`try-with-resources` + `finally` 消费流**。
+- **Dubbo 为何几乎无业务侧连接泄漏？** 业务代码只调接口，根本碰不到连接对象，底层 Netty 长连接 100% 由框架托管；但 Dubbo 需防 **`DefaultFuture` Map 占坑内存泄漏**（下游断电永不回包）。
+
+### 5. Dubbo 防 `DefaultFuture` 泄漏的核心利器：时间轮（`HashedWheelTimer`）
+- **为何不用 `ScheduledThreadPoolExecutor`**：最小堆插删为 $O(\log N)$ 且有全局锁竞争，单机万级 QPS 每秒 2 万次插删扛不住。
+- **时间轮原理（时钟表盘）**：512 格环形数组 + 单线程指针每隔 `tickDuration`（Dubbo 默认 **30ms**）跳 1 格，每格挂双向链表：
+  - **放任务 $O(1)$**：直接算 `(cur + delay/tick) % 512` 挂链表尾（超一圈记 `remainingRounds` 剩余圈数）；
+  - **取消任务 $O(1)$**：正常回包调用 `timeout.cancel()` 直接摘除；
+  - **超时清理**：指针扫到 `round == 0` 的未取消任务，触发 `TimeoutCheckTask` 唤醒业务线程抛超时并 `FUTURES.remove(id)` 防内存泄漏。
+- **生产红线**：单线程推指针，**严禁在时间轮回调里做耗时阻塞 IO**（Dubbo 仅把超时事件扔给业务线程池通知，自身瞬间返回继续走表盘）。
