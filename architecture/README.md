@@ -49,7 +49,7 @@ Architecture study notes.
    - [02-rpc-framework](06-service-architecture/02-rpc-framework/) — RPC Framework (5)
      - [188｜RPC协议：从HTTP到私有协议](06-service-architecture/02-rpc-framework/188-rpc-protocol/188-rpc-protocol.md)
      - [189｜连接管理：从短连接到连接池](06-service-architecture/02-rpc-framework/189-connection-management/189-connection-management.md)
-     - [190｜序列化：从JSON到高效序列化](06-service-architecture/02-rpc-framework/190-serialization/)
+     - [190｜序列化：从JSON到高效序列化](06-service-architecture/02-rpc-framework/190-serialization/190-serialization.md)
      - [191｜超时设计：从固定到分级](06-service-architecture/02-rpc-framework/191-timeout-design/)
      - [192｜重试策略：从简单到智能](06-service-architecture/02-rpc-framework/192-retry-strategy/)
    - [03-async-architecture](06-service-architecture/03-async-architecture/) — Async Architecture (5)
